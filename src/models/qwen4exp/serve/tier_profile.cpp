@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
 #include "basalt_version.h"
+#include "basalt_git.h"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 #include <filesystem>
@@ -117,6 +118,8 @@ void QfnEngine::save_expert_stats(const char* why) {
         << "  \"model\": \"" << json_escape(model_name) << "\",\n"
         << "  \"model_path\": \"" << json_escape(o.model) << "\",\n"
         << "  \"basalt_version\": \"" << json_escape(BASALT_VERSION) << "\",\n"
+        << "  \"basalt_revision\": \"" << BASALT_BENCH_GIT << (BASALT_BENCH_DIRTY ? "-dirty" : "") << "\",\n"
+        << "  \"completed_requests\": " << stats_completed_requests << ",\n"
         << "  \"snapshot_type\": \"cumulative\",\n"
         << "  \"reason\": \"" << json_escape(why) << "\",\n"
         << "  \"n_layers\": " << g.n_layers << ",\n"
@@ -201,6 +204,8 @@ void QfnEngine::save_razor_stats(const char* why) {
         << "  \"model\": \"" << json_escape(model_name) << "\",\n"
         << "  \"model_path\": \"" << json_escape(o.model) << "\",\n"
         << "  \"basalt_version\": \"" << json_escape(BASALT_VERSION) << "\",\n"
+        << "  \"basalt_revision\": \"" << BASALT_BENCH_GIT << (BASALT_BENCH_DIRTY ? "-dirty" : "") << "\",\n"
+        << "  \"completed_requests\": " << stats_completed_requests << ",\n"
         << "  \"reason\": \"" << json_escape(why) << "\",\n"
         << "  \"n_layers\": " << g.n_layers << ",\n"
         << "  \"n_experts\": " << g.n_expert << ",\n"
