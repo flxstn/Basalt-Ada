@@ -24,8 +24,10 @@ Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() { release(); }
 
 void Prefill::reset() {
+    const uint8_t* mask = impl_->expert_mask;
     release();
     impl_.reset(new Impl);
+    impl_->expert_mask = mask;
     stats_ = PrefillStats{};
 }
 

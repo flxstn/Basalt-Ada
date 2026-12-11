@@ -702,6 +702,8 @@ private:
     int slots_running_ = 1;            ///< the slots of the last round
 
     int init_prompt();
+    uint8_t* expert_mask_device = nullptr;
+    int load_expert_mask();
     int init_verify();
     int init_tiers();
     int init_memory();

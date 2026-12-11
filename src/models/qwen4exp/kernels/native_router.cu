@@ -416,4 +416,23 @@ void route_prior_top10(const float* logits, const ResidentTabs& held, float lamb
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
+__global__ void mask_router_logits_kernel(float* __restrict__ logits, const uint8_t* __restrict__ eligible,
+                                          int n_expert, int n_tok) {
+    const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    const int n = n_tok * n_expert;
+    if (i >= n) return;
+    if (eligible[i % n_expert] == 0) logits[i] = -INFINITY;
+}
+
+void mask_router_logits(float* logits, const uint8_t* eligible, int n_tok, int n_expert, void* stream) {
+    if (eligible == nullptr || n_tok < 1 || n_expert < 1) return;
+    if (!stream || !logits)
+        throw std::invalid_argument("mask_router_logits: requires a stream and logits");
+    const int n = n_tok * n_expert;
+    const int threads = 256;
+    mask_router_logits_kernel<<<(unsigned) ((n + threads - 1) / threads), threads, 0,
+                                static_cast<cudaStream_t>(stream)>>>(logits, eligible, n_expert, n_tok);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
 }

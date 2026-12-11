@@ -229,6 +229,7 @@ int QfnEngine::init_verify() {
 }
 
 int QfnEngine::capture_windows() {
+    if (const int code = load_expert_mask()) return code;
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     // every solo window width's graph is captured before READY, not by the first request that needs it

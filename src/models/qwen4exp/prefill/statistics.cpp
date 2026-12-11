@@ -14,6 +14,8 @@
 namespace basalt::prefill {
 using namespace detail;
 
+void Prefill::set_expert_mask(const uint8_t* mask) { impl_->expert_mask = mask; }
+
 void Prefill::route_hist_reset() {
     Impl& m = *impl_;
     if (m.g == nullptr) return;

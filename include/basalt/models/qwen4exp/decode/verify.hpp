@@ -437,6 +437,7 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
+    void set_expert_mask(const uint8_t* mask) { expert_mask_ = mask; }
     void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
         df_taps_ = taps;
         df_ld_ = ld;
@@ -546,6 +547,7 @@ private:
     } fl_;
     // the pair's snapshot and optimistic commit
     void* pair_snap_ = nullptr;
+    const uint8_t* expert_mask_ = nullptr;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
