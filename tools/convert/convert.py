@@ -44,6 +44,10 @@ Inputs
                      With --sections-from and --checkpoint it replaces the mtp/dense copied from BASE (same size required)
   --draft-vocab FILE the token subset the draft head may propose (int32 ids; needs --mtp-source)
 
+From a dense qwen35 GGUF
+  --gguf FILE --out MODEL.basalt [--keep-mtp | --drafter DIR] [--name NAME] [--dry-run] [--force]
+                     text only: keep the original target encodings. --drafter adds plain DFlash from BF16 safetensors.
+
 From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --checkpoint DIR   NVIDIA Model Optimizer's NVFP4 safetensors (config.json, the model-NNNNN-of-NNNNN shards, the FP8
                      n-gram table shards, tokenizer files, generation_config.json, README.md). The routed experts keep
@@ -961,6 +965,19 @@ class Job:
         n = self.w.add_size(name, size) if size is not None and self.dry else self.w.add_chunks(name, chunks)
         self._report(name, n, time.time() - t)
 
+    def tokenizer(self, kv, directory):
+        import tokenizer
+        tokenizer.extract_metadata(kv, directory)
+        for path in sorted((directory / "tokenizer").iterdir()):
+            if path.is_file():
+                self.file(f"tokenizer/{path.name}", path)
+
+    def gguf(self, parts, align=TENSOR_ALIGN):
+        t = time.time()
+        offsets = self.w.add_parts("gguf", parts, align)
+        self._report("gguf", self.w.entries[-1][2], time.time() - t)
+        return offsets
+
     def hc8(self):
         """The `hc8` section, from the `dense` and `mtp/dense` sections already written."""
         t = time.time()
@@ -1016,6 +1033,79 @@ def same_tokens(a, b) -> bool:
     if a is None or b is None or len(a) != len(b):
         return a == b
     return all(x == y or {x, y} == {f"[PAD{i}]", TT.reserved_name(i)} for i, (x, y) in enumerate(zip(a, b)))
+
+def convert_qwen35(a) -> None:
+    from contextlib import nullcontext
+    from multiprocessing import Pool
+
+    from checkpoint_qwen35 import Drafter
+    from gguf_qwen35 import ARCH, MTP_OFFSET_NORMS, fold_mtp_norm, text_source
+
+    out = Path(a.out)
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    if not out.parent.is_dir():
+        die(f"{out.parent} does not exist")
+    try:
+        model = S.SourceModel(source_paths(a.gguf))
+        kv = {k: json_safe(v) for k, v in text_source(model, a.keep_mtp).items()}
+        _, tensors = source_tensors(model)
+        drafter = None
+        if a.drafter:
+            embd = model.where["token_embd.weight"][1].type_name
+            head = model.where["output.weight"][1].type_name
+            if embd not in ("Q4_K", "Q6_K") or head != "Q6_K":
+                raise S.ConvertError("qwen35: plain DFlash requires a Q4_K or Q6_K embedding and a Q6_K output head")
+            drafter = Drafter(a.drafter, target_kv=kv)
+            kv.update(drafter.kv())
+        name = a.name or kv.get("general.name") or A.gguf_stem(a.gguf[0])
+        kv["general.name"] = name
+        workers = Pool(a.workers) if drafter and not a.dry_run else nullcontext()
+        with workers as pool, tempfile.TemporaryDirectory(dir=None if a.dry_run else out.parent) as tmp:
+            directory = Path(tmp)
+            partial = directory / "model.basalt"
+            job = Job(DryWriter() if a.dry_run else ModelWriter(str(partial)))
+            try:
+                print("planning sections:" if a.dry_run else "writing sections:", flush=True)
+                job.tokenizer(kv, directory)
+                parts = [fold_mtp_norm(model.bytes(n)) if n in MTP_OFFSET_NORMS else (path, start, size)
+                         for n, path, start, size, _ in tensors]
+                if drafter:
+                    for n, t in drafter.tensors.items():
+                        if a.dry_run or t.type_name == "Q8_0":
+                            parts.append(Stream(t.expected_bytes(), () if a.dry_run else drafter.chunks(n, pool)))
+                        else:
+                            parts.append(drafter.float_bytes(n))
+                offsets = job.gguf(parts)
+                meta = {"format": "basalt", "version": 2, "name": name, "arch": ARCH,
+                        "converter": {"tool": "tools/convert/convert.py"},
+                        "sources": [source_record(p) for p in model.paths], "gguf_kv": kv,
+                        "tensors": {n: {"type": t.type_name, "type_id": t.type_id, "shape": list(t.shape),
+                                        "bytes": size, "offset": offset}
+                                    for (n, _, _, size, t), offset in zip(tensors, offsets)}}
+                if drafter:
+                    for (n, t), offset in zip(drafter.tensors.items(), offsets[len(tensors):]):
+                        meta["tensors"][n] = {"type": t.type_name, "type_id": t.type_id, "shape": t.ne,
+                                              "bytes": t.expected_bytes(), "offset": offset}
+                    meta["dflash"] = {"files": [source_record(p) for p in (drafter.dir / "config.json", *drafter.files)]}
+                if license_name := kv.get("general.license"):
+                    meta["license"] = {"name": license_name}
+                job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                job.w.close()
+            finally:
+                if not a.dry_run:
+                    job.w.f.close()
+            if not a.dry_run:
+                os.replace(partial, out)
+    except (S.ConvertError, OSError, ValueError, KeyError) as e:
+        die(str(e))
+    if a.dry_run:
+        for section, offset, size, _ in job.w.entries:
+            print(f"  {section:<28} {offset:>16} {size:>16}")
+        print(f"dry run: {len(job.rows)} sections, {job.w.pos} bytes -> {out}")
+    else:
+        total = out.stat().st_size
+        print(f"done: {len(job.rows)} sections, {total / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
 def convert(a) -> None:
@@ -1921,9 +2011,10 @@ def main():
                          "else from the checkpoint or the GGUF")
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
+    ap.add_argument("--keep-mtp", action="store_true", help="with a dense qwen35 --gguf: retain its named MTP layer")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
-    ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
+    ap.add_argument("--verify", metavar="PACK.basalt", help="verify PACK against --gguf and the plain DFlash --drafter, if present")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
@@ -2004,7 +2095,8 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --gguf: a plain DFlash drafter; "
+                    "with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "
@@ -2037,6 +2129,10 @@ def main():
                          "--workers and --force, and no other operation")
     if a.chat_template and not a.exl3:
         ap.error("--chat-template goes with --exl3; a --checkpoint pack takes the checkpoint's own chat_template.jinja")
+
+    if a.keep_mtp and (not a.gguf or a.checkpoint or a.verify or a.into or a.nvfp4 or
+                       not Path(a.gguf[0]).is_file() or source_architecture(Path(a.gguf[0])) != "qwen35"):
+        ap.error("--keep-mtp requires a dense qwen35 --gguf conversion")
     if a.mlp_nvfp4 and (not a.checkpoint or a.sections_from or a.requant_dense_q6k):
         ap.error("--mlp-nvfp4 goes with a gemma4 --checkpoint")
     if a.experts_mxfp8 and (not a.checkpoint or a.sections_from):
@@ -2110,10 +2206,10 @@ def main():
         ap.error("--dense-q6k needs --nvfp4")
     if a.verify:
         if not a.gguf or a.out or a.sections_from or a.checkpoint or a.dspark or a.dflash2:
-            ap.error("--verify takes --gguf and nothing else")
+            ap.error("--verify takes --gguf and optionally --drafter")
         import verify_pack
         try:
-            ok = verify_pack.verify(a.verify, a.gguf, a.workers)
+            ok = verify_pack.verify(a.verify, a.gguf, a.workers, a.drafter)
         except S.ConvertError as e:
             die(str(e))
         sys.exit(0 if ok else 1)
@@ -2224,6 +2320,16 @@ def main():
         convert_bf16(a)
         return
     src_arch = source_architecture(Path(a.gguf[0]))
+    if src_arch == "qwen35":
+        if any((a.sections_from, a.mmproj, a.hf_dir, a.mtp_source, a.mtp_dense, a.draft_vocab, a.dspark,
+                a.compat_bf16, a.head)):
+            ap.error("qwen35 --gguf takes --out, --name, --dry-run, --no-vision, --keep-mtp, --drafter and --force")
+        if a.keep_mtp and a.drafter:
+            ap.error("choose either --keep-mtp or --drafter")
+        convert_qwen35(a)
+        return
+    if a.drafter:
+        ap.error("--drafter with --gguf requires dense qwen35")
     if src_arch in ("inkling2_loop", "inkling2"):
         import inkling2_gguf as IG
         IG.build(a, Job, source_paths, export_tokenizer, fingerprint, die)
