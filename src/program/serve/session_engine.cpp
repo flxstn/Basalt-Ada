@@ -1625,7 +1625,7 @@ private:
         std::vector<int32_t> classes;
         if (max_new != 1 || !runtime_.line.starts_with("GEN 1 readout=") ||
             !parse_ids(req_readout, 3, classes) || classes.size() != 3 ||
-            max_window() > 1 || rt_.sfx || in_slot || runtime_.o.batch > 0 || runtime_.o.prompt_cache) {
+            max_window() > 1 || rt_.sfx || in_slot || runtime_.admit_slot >= 0 || runtime_.o.batch > 1 || runtime_.o.prompt_cache) {
             std::puts("ERR readout requires three token ids and a dedicated uncached non-speculative session");
             return Flow::error;
         }
