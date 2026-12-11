@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -1597,7 +1598,75 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
+    Flow decode_readout() {
+        const auto parse_ids = [&](std::string_view text, size_t limit, std::vector<int32_t>& out) {
+            out.clear();
+            while (!text.empty() && out.size() < limit) {
+                int32_t id;
+                const auto end = text.data() + text.size();
+                const auto parsed = std::from_chars(text.data(), end, id);
+                if (parsed.ec != std::errc{} || id < 0 || id >= runtime_.n_vocab) return false;
+                out.push_back(id);
+                if (parsed.ptr == end) return true;
+                if (*parsed.ptr != ',') return false;
+                text.remove_prefix((size_t) (parsed.ptr - text.data()) + 1);
+            }
+            return false;
+        };
+        std::vector<int32_t> classes;
+        if (max_new != 1 || !runtime_.line.starts_with("GEN 1 readout=") ||
+            !parse_ids(req_readout, 3, classes) || classes.size() != 3 ||
+            max_window() > 1 || rt_.sfx || in_slot || runtime_.o.batch > 0 || runtime_.o.prompt_cache) {
+            std::puts("ERR readout requires three token ids and a dedicated uncached non-speculative session");
+            return Flow::error;
+        }
+        p = fold_p0;
+        consumed.assign(ids.begin(), ids.begin() + p);
+        std::vector<int32_t> delta(ids.begin() + p, ids.begin() + n);
+        std::vector<float> logits(runtime_.n_vocab);
+        d0 = Clock::now();
+        auto& session = rt_.session();
+        const int cap = std::max(1, max_verify_window());
+        std::vector<int32_t> picks(cap);
+        while (!runtime_.halted()) {
+            for (size_t i = 0; i < delta.size();) {
+                const int count = (int) std::min<size_t>(delta.size() - i, cap);
+                basalt::model::DecodeRequest r;
+                r.tokens = delta.data() + i;
+                r.n_tokens = count;
+                r.pos = p;
+                r.row_tokens = picks.data();
+                r.logits = i + count == delta.size() ? logits.data() : nullptr;
+                if (const auto result = session.decode_window(r); !result.ok()) {
+                    std::printf("ERR readout advance: %s\n", result.message.c_str());
+                    return Flow::error;
+                }
+                std::string err;
+                if (!commit(count, err, 2)) {
+                    std::printf("ERR readout commit: %s\n", err.c_str());
+                    return Flow::error;
+                }
+                consumed.insert(consumed.end(), delta.begin() + i, delta.begin() + i + count);
+                p += count;
+                i += count;
+            }
+            std::printf("SCORES %.9g %.9g %.9g\n", logits[classes[0]], logits[classes[1]], logits[classes[2]]);
+            std::fflush(stdout);
+            std::string line;
+            int status;
+            do { status = runtime_.next_line_within(line, 100); } while (!status && !runtime_.halted());
+            if (status != 1 || line == "ENDREADOUT") break;
+            if (!line.starts_with("ADVANCE ") ||
+                !parse_ids(std::string_view(line).substr(8), runtime_.o.max_context - p, delta)) {
+                std::puts("ERR invalid readout continuation");
+                return Flow::error;
+            }
+        }
+        finish = "stop";
+        return Flow::proceed;
+    }
     Flow decode() override {
+        if (!req_readout.empty()) return decode_readout();
         using Host = basalt::core::DecodeHostTiming;
         const Host::Scope scope(basalt::core::diagnostics().decode_timing ? &host_timing_ : nullptr);
         const Flow flow = decode_loop(*this);
