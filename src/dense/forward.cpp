@@ -85,7 +85,7 @@ const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int ty
 // the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
 void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     const int H = m.g.n_embd;
-    kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, T, H, m.ws.tmp, s);
+    kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, tok, T, H, m.ws.tmp, s);
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
@@ -324,7 +324,7 @@ void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, int T, cudaStre
     a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
-    if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
+    if (st.alt_ready) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
 #if BASALT_CUDA_CC >= 90
     kernels::dec_gdn_rec(a, T, s);
 #else
@@ -862,7 +862,7 @@ bool launch_window(Model& m, SessionState& st, const int32_t* tokens, int T, int
     if (tokens) cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.pos, pos3, (size_t) T * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     // a one-row window writes the other state buffer (st.alt_ready); the graph is the one of the buffer in use
-    st.alt_ready = T == 1 && st.gdn_alt != nullptr;
+    st.alt_ready = BASALT_CUDA_CC >= 90 && T == 1 && st.gdn_alt != nullptr;
     st.rec_row = 0;   // a lone window's GDN rows from the window scratch's first row
     cudaGraphExec_t& wg = (tree ? st.tree_wg : st.wg)[st.gdn != st.gdn_first ? 1 : 0][T];
     if (wg) {
@@ -1162,7 +1162,7 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
         cudaMemcpyAsync(b.tmp, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
     } else {
         cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+        kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, b.tok, T, H, b.tmp, s);
     }
     kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1
@@ -1606,7 +1606,7 @@ void mtp_body(Model& m, SessionState& st, const float* hid, const int32_t* tok, 
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
     kernels::PdlScope pdl(true, true);   // as a decode window's (its first launch follows the uploads)
-    kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, n, H, b.tmp, s);
+    kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, tok, n, H, b.tmp, s);
     mtp_input(m, b.tmp, hid, b.cat, n, s);
     prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, n, s), b.tmp, n, s);
     kernels::to_bf16(b.tmp, b.x, (int64_t) n * H, s);
@@ -1697,7 +1697,7 @@ bool mtp_batch(Model& m, const MtpRow* rows, int S, cudaStream_t s, std::string&
     const int total_tiles = stage_mtp_attn(m, segs.data(), S, ntl, s);
     {   // the rows through the drafter as mtp_body takes one, each row's attention over its own session's cache
         kernels::PdlScope pdl(true, true);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, S, H, b.tmp, s);
+        kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, b.tok, S, H, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, S, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, S, s), b.tmp, S, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) S * H, s);
@@ -1768,7 +1768,7 @@ bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::
     const int total_tiles = stage_mtp_attn(m, segs.data(), (int) segs.size(), ntl, s);
     {   // as mtp_body without an output: the drafter's cells of every row, each segment in its own session's cache
         kernels::PdlScope pdl(true, true);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, rows, H, b.tmp, s);
+        kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, b.tok, rows, H, b.tmp, s);
         mtp_input(m, b.tmp, b.y, b.cat, rows, s);
         prod(m, d.fc, wact(m, b.cat, d.fc.type, 2 * H, rows, s), b.tmp, rows, s);
         kernels::to_bf16(b.tmp, b.x, (int64_t) rows * H, s);
