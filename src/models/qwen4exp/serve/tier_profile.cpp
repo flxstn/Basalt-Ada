@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
+#include "basalt_version.h"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 #include <filesystem>
