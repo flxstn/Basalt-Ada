@@ -411,6 +411,12 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
     }
+    if (v_.expert_stats_on_ && v_.stats_win_ids_ != nullptr && v_.stats_win_w_ != nullptr) {
+        const size_t layer_off = (size_t) (l - v_.lb_) * (size_t) v_.max_t_ * (size_t) K;
+        const size_t cnt = (size_t) n * (size_t) K;
+        cudaMemcpyAsync(v_.stats_win_ids_ + layer_off, v_.ids_, cnt * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(v_.stats_win_w_ + layer_off, v_.w_, cnt * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+    }
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;
         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;

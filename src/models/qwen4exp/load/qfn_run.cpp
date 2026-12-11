@@ -22,6 +22,10 @@
 namespace basalt::models::qwen4exp {
 
 int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
+    if (!o.razor_stats_save.empty() && (!o.expert_mask.empty() || !o.expert_stats_save.empty() ||
+                                         o.short_read != 0 || !o.serve || chosen_cards.size() > 1))
+        return fatal_start_error("--razor-stats-save needs single-GPU serving, --short-read 0 and unmasked routing");
+    basalt::prefill::Prefill::set_razor_refill_mode(!o.razor_stats_save.empty());
     using namespace basalt::models::qwen4exp::generate;
     Context context;
     std::string& ppl_base = o.ppl_base;
