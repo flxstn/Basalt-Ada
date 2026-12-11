@@ -517,6 +517,7 @@ private:
     bool xq_round(bool pre_ranked = false, bool defer_copies = false);
     bool xq_advance(bool wait, bool defer_copies = false);
     bool xq_drain();
+    int64_t stats_completed_requests = 0;
     void save_razor_stats(const char* why);
     void save_expert_stats(const char* why);
     void save_profile(const char* why);

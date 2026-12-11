@@ -1402,6 +1402,8 @@ if(BUILD_TESTING)
 endif()
 add_dependencies(basalt-bench basalt basalt-device)
 add_dependencies(basalt_bench_objects git_stamp)
+add_dependencies(model_qwen4exp git_stamp)
+target_include_directories(model_qwen4exp PRIVATE ${CMAKE_BINARY_DIR}/stamp)
 add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
