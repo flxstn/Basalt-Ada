@@ -183,7 +183,7 @@ namespace {
 bool decode_drafter(Model& m, std::string& err) {
     m.bd_dec = m.w.dflash;
     BlockDrafter& bd = m.bd_dec;
-    if (!bd.present || m.o.drafter != Drafter::Block) return true;
+    if (!bd.present || bd.plain || m.o.drafter != Drafter::Block) return true;
     // the memory and the new forms now (later sizing sees them); the kernels that make them once the weights have landed
     // (attach_drafter), in this order, through one scratch buffer of the largest matrix
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
@@ -377,7 +377,7 @@ uint64_t session_bytes(const Geometry& g, int64_t max_context, bool mtp, int kv,
 
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
     if (!bd.present) return 0;
-    return bd.layers.size() * 2 * (uint64_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 + (uint64_t) kWindow * (g.n_embd * 4 + 16) +
+    return bd.layers.size() * 2 * (uint64_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 + (uint64_t) kWindow * (g.n_embd * 4 + 16 + (bd.plain ? kernels::kLogprobStride * sizeof(float) : 0)) +
            64 * 256;
 }
 

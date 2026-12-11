@@ -48,12 +48,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
     }
     // the drafter's state, the logits and the picks on the card that holds layer 0
     const bool head = m.lb == 0, mtp = head && m.o.drafter == Drafter::Mtp, block = head && m.o.drafter == Drafter::Block;
-    size_t blockbytes = 0;
-    if (block) {
-        const BlockDrafter& bd = m.w.dflash;
-        blockbytes = bd.layers.size() * 2 * (size_t) (bd.window + 256) * bd.n_kv * bd.head_dim * 2 +
-                      (size_t) kWindow * (g.n_embd * 4 + 16) + 64 * 256;
-    }
+    const uint64_t blockbytes = block ? block_session_bytes(g, m.w.dflash) : 0;
     // with the KV pool the arena holds no cells: each cache reserves the whole context's range and maps it as it is used
     const bool pooled = m.o.kv_pool;
     const bool alt = !pooled || m.sessions_made++ == 0;
@@ -181,6 +176,7 @@ bool init_state(Model& m, SessionState& st, std::string& err) {
             st.dv.push_back(st.arena.take<uint16_t>((size_t) st.dctx_cap * bd.n_kv * bd.head_dim));
         }
         st.dacc = st.arena.take<float>((size_t) kWindow * g.n_embd);
+        if (bd.plain) st.lp = st.arena.take<float>((size_t) kWindow * kernels::kLogprobStride);
         st.dids = st.arena.take<int32_t>(kWindow);
         st.dconf = st.arena.take<float>(kWindow);
         st.dq_ids = st.arena.take<int32_t>((size_t) kWindow * kDraftQ);
@@ -517,7 +513,7 @@ public:
     }
 
     Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
-        if (block_) {
+        if (block_ && !m_.w.dflash.plain) {
             if (m_.w.dflash.sel_u_scale != nullptr && st_.dtree != nullptr && st_.dgreedy) {
                 if (n_draft_ <= 0) {
                     n = 0;
@@ -570,7 +566,7 @@ public:
                 return fail(m_.o.arch + ": the block drafter failed");
             return {};
         }
-        if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
+        if (!drafter_ && !block_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
         float h[kWindow * kernels::kLogprobStride];
         n = std::min(n_draft_, max_n);
         if (n <= 0) {
@@ -1565,7 +1561,7 @@ private:
         // each by min(1, p / q), else draws the residual (sampler.hpp): the tokens are distributed as the model's, and a
         // drafter that spreads its guesses like the model keeps more of them than its best guesses would.  Greedy requests
         // and a request with its own seed keep the drafter's best candidates and the plain draws.
-        st_.dtemp = block_ && sampled && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
+        st_.dtemp = block_ && !m_.w.dflash.plain && sampled && sampling_.draw_drafts ? sampling_.temperature : 0.0f;
         st_.dseed = sampling_.seed;
         if (r.drawn_drafts && st_.dtemp > 0.0f && r.n_tokens > 1) {
             sampling_.drafts = st_.dids;

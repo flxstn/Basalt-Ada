@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -40,9 +41,10 @@ program::VramReserve vram_reserve(const model::LoadRequest& req) {
 }
 
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
-bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
+bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, const dense::Geometry& g, int64_t context, std::string& err) {
     const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
     const auto f = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (float) v->num() : 0.0f; };
+    d.plain = u("plain") == 1;
     d.block = u("block_size");
     d.mask_id = u("mask_token_id");
     d.conv_group = u("conv_group");
@@ -59,18 +61,37 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
     if (const MetaValue* t = gg.get("qwen35.dflash.target_layers"))
         for (const MetaValue& x : t->items) d.target_layers.push_back((int) x.u);
     bool targets_ok = !d.target_layers.empty();
-    for (int tl : d.target_layers) targets_ok = targets_ok && tl >= 0 && tl < n_layers;
+    for (int tl : d.target_layers) targets_ok = targets_ok && tl >= 0 && tl < g.n_layers;
     const int ck = u("conv_kernel");
-    const bool conv_ok = (ck == 0 && d.conv_group == 0) || (ck == 2 && d.conv_group > 0 && H % d.conv_group == 0);
+    const bool conv_ok = (ck == 0 && d.conv_group == 0) || (ck == 2 && d.conv_group > 0 && g.n_embd % d.conv_group == 0);
     if (d.block < 2 || d.block > 16 || !targets_ok || !conv_ok || n_blocks <= 0 ||
         d.n_kv <= 0 || d.n_head <= 0 || d.n_head % d.n_kv != 0 || d.n_head / d.n_kv > 8 ||
-        (d.head_dim != 128 && d.head_dim != 256) || d.top_k <= 0 || d.top_k > 64 || d.rank <= 0 ||
+        (d.head_dim != 128 && d.head_dim != 256) ||
+        (!d.plain && (d.top_k <= 0 || d.top_k > 64 || d.rank <= 0)) ||
         d.window <= 0) {
         err = "qwen35: the pack's block drafter has a shape the engine does not run";
         return false;
     }
     d.layers.clear();
     for (int l = 0; l < n_blocks; ++l) d.layers.emplace_back();
+    if (d.plain) {
+        const MetaValue* windows = gg.get("qwen35.dflash.attention.windows");
+        if (!windows || windows->items.size() != d.layers.size() || context <= 0 ||
+            context > std::numeric_limits<int>::max() - 256 || d.mask_id < 0 || d.mask_id >= g.n_vocab || ck != 0 ||
+            (int64_t) d.n_kv * d.head_dim > (int64_t) g.n_kv * g.head_dim ||
+            u("feed_forward_length") != g.n_ff || d.theta <= 0 || d.eps <= 0) {
+            err = "qwen35: invalid plain DFlash geometry";
+            return false;
+        }
+        for (size_t l = 0; l < d.layers.size(); ++l) {
+            if (windows->items[l].u > (uint64_t) d.window) {
+                err = "qwen35: invalid plain DFlash attention window";
+                return false;
+            }
+            d.layers[l].window = (int) windows->items[l].u;
+        }
+        d.window = (int) context;
+    }
     d.present = true;
     return true;
 }
@@ -251,8 +272,12 @@ private:
         }
         if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
         dense::BlockDrafter bd_meta;
-        if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
+        if (want_block && !block_meta(gg, bd_meta, g, req.max_context, err)) return false;
         if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
+        if (bd_meta.plain && (o.sessions != 1 || o.vision || req.gpus.cards.size() > 1 || o.kv_fp4 || o.kv_k8v5)) {
+            err = "qwen35: plain DFlash requires one text-only session on one GPU with FP16 or INT8 target KV";
+            return false;
+        }
         if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
         plan_file_ = plan_.file(path);
         stage_file_ = stage_plan_.file(path);
@@ -359,8 +384,14 @@ private:
             queue_to_ = &plan_;
             dev_bytes_ = before;
         }
-        if (want_block && !block_drafter(gg, w.dflash, H, g.n_layers, err)) return false;
-        if (want_block) w.dflash.window = (int) std::min<int64_t>(w.dflash.window, req.max_context);
+        if (want_block) {
+            w.dflash = std::move(bd_meta);
+            if (w.dflash.plain && (w.head.type != kTypeQ6K || (w.embd_type != kTypeQ4K && w.embd_type != kTypeQ6K))) {
+                err = "qwen35: plain DFlash requires a Q4_K or Q6_K embedding and a Q6_K output head";
+                return false;
+            }
+            if (!block_drafter(gg, w.dflash, H, err)) return false;
+        }
         if (want_mtp) {   // the pack's drafter layer, for --spec
             dense::Mtp& d = w.mtp;
             dense::Layer& L = d.layer;
@@ -641,12 +672,9 @@ private:
     }
 
     // the pack's DFlash 2 block drafter (dflash.* tensors, qwen35.dflash.* metadata)
-    bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers, std::string& err) {
-        if (!block_meta(gg, d, H, n_layers, err)) return false;
-        d.layers.clear();
-        d.present = false;
+    bool block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, std::string& err) {
         const auto u = [&](const char* k) { const MetaValue* v = gg.get(std::string("qwen35.dflash.") + k); return v ? (int) v->u : 0; };
-        const int layers = u("block_count"), ff = u("feed_forward_length");
+        const int ff = u("feed_forward_length");
         if (ff <= 0) {
             err = "qwen35: the pack's block drafter has an invalid feed_forward_length";
             return false;
@@ -660,9 +688,9 @@ private:
         d.hidden_norm = floats(gg, "dflash.hidden_norm.weight", H, err);
         d.norm = floats(gg, "dflash.norm.weight", H, err);
         if (!d.hidden_norm || !d.norm) return false;
-        for (int l = 0; l < layers; ++l) {
+        for (size_t l = 0; l < d.layers.size(); ++l) {
             const std::string p = "dflash.blk." + std::to_string(l) + ".";
-            dense::BlockDrafter::Layer L;
+            auto& L = d.layers[l];
             L.attn_norm = floats(gg, p + "attn_norm.weight", H, err);
             L.ffn_norm = floats(gg, p + "post_attention_norm.weight", H, err);
             L.q_norm = floats(gg, p + "attn_q_norm.weight", d.head_dim, err);
@@ -681,8 +709,8 @@ private:
                 !linear(gg, p + "ffn_gate", ff, H, L.gate, err) || !linear(gg, p + "ffn_up", ff, H, L.up, err) ||
                 !linear(gg, p + "ffn_down", H, ff, L.down, err))
                 return false;
-            d.layers.push_back(L);
         }
+        if (d.plain) return true;
         d.sel_h = bf16(gg, "dflash.selector.hidden.weight", (int64_t) d.rank * H, err);
         d.pred = bf16(gg, "dflash.selector.pred", (int64_t) d.rank * desc_.n_vocab, err);
         d.succ = bf16(gg, "dflash.selector.succ", (int64_t) d.rank * desc_.n_vocab, err);
