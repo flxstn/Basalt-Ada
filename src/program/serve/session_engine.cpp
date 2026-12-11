@@ -1353,16 +1353,17 @@ public:
         counts0_ = rt_.session().expert_counts();
         draft_log_ = basalt::core::diagnostics().draft_log.empty() ? nullptr : rt_.draft_log();
         if (draft_log_ != nullptr) {
-            std::fprintf(draft_log_, "R temp=%g S=%d\n", (double) req_temperature, max_window());
+            std::fprintf(draft_log_, "R temp=%g S=%d verify_full=%d\n", (double) req_temperature, max_window(), (int) req_verify_full);
             std::fflush(draft_log_);
         }
     }
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
+    bool supports_full_verification() const override { return runtime_.o.batch <= 0 && max_window() > 1; }
     int draft_window() {
         if (n_draft_ > 0 && conf_[0] > 1.5f)
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
-        const int T = rt_.policy->window(conf_.data(), n_draft_);
+        const int T = req_verify_full ? std::min(max_window(), n_draft_ + 1) : rt_.policy->window(conf_.data(), n_draft_);
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, most_rows()));
     }
     // the context's end, or a position the session changes state at (window_limit)
@@ -1374,7 +1375,7 @@ public:
     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
     // expects more tokens per ms from it
     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
-        if (!rt_.sfx || first_window || ppl != nullptr) return;
+        if (req_verify_full || !rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), most_rows());
         if (most < 2) return;
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
@@ -1511,7 +1512,7 @@ public:
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        if (rt_.sfx && ppl == nullptr && a >= e0) {
+        if (!req_verify_full && rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
@@ -1520,7 +1521,9 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
+        const int n = req_verify_full ? max_window() - 1 : drafts_ahead(T, max_window());
+        Clock::time_point draft_started;
+        if (draft_log_ != nullptr) draft_started = Clock::now();
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);
@@ -1534,14 +1537,20 @@ public:
         if (!hooked) after_launch();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
-        const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
+        const auto need = [this](const float* c, int j, int m) {
+            return req_verify_full || (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m);
+        };
         if (basalt::model::Result r = rt_.session().draft_end(drafts_.data(), conf_.data(), max_window() - 1, n_draft_, need); !r.ok()) {
             runtime_.err = r.message;
             return false;
         }
+        if (draft_log_ != nullptr) {
+            const double ms = std::chrono::duration<double, std::milli>(Clock::now() - draft_started).count();
+            std::fprintf(draft_log_, "DRAFT_MS %d %.3f\n", n_draft_, ms);
+        }
         // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
         // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        if (!req_verify_full && rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
             if (joint >= 0.60) {
@@ -1575,7 +1584,7 @@ public:
     bool window_parts(basalt::core::WindowParts& p) const { return rt_.session().window_parts(p); }
     bool window_cold() const { return rt_.session().window_cold(); }
     void observe_policy(bool from_sfx, bool from_grammar, int n_neural, int T, int a, int sfx_match, Clock::time_point round0) {
-        if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
+        if (req_verify_full || ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
         const basalt::model::ModelSession& s = rt_.session();
         const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
         if (!from_grammar) {
