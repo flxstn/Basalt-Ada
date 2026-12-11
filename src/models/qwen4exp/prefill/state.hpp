@@ -40,7 +40,8 @@ struct Prefill::Impl {
     double* razor_sq = nullptr;              // --razor-stats-save: prefill squared refill damage sums [n_layers * n_expert]
     int64_t razor_n = 0, razor_rows = 0;
     bool razor_on = false;
-    float* refill_w = nullptr;
+    float *refill_w = nullptr, *refill_selected = nullptr;
+    int32_t* refill_ids = nullptr;
     const uint8_t* expert_mask = nullptr;
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;

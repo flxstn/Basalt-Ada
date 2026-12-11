@@ -297,69 +297,40 @@ void route_stats_add_window(const int32_t* win_ids, const float* win_w, int n_la
 
 namespace {
 
-__device__ float refill_warp_sum(float v) {
-    for (int d = 16; d > 0; d >>= 1) v += __shfl_xor_sync(0xffffffffu, v, d);
-    return v;
-}
-
-__device__ float refill_warp_max(float v) {
-    for (int d = 16; d > 0; d >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, d));
-    return v;
-}
-
-template <int REG, int TOPK>
-__global__ void route_refill_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                    float* __restrict__ wout, float* __restrict__ refill_w, int64_t T) {
-    constexpr int STRIDE = TOPK + 1;
-    const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+__global__ void route_refill_kernel(const float* logits, const int32_t* picks, const float* selected,
+                                    int32_t* ids, float* weights, float* refill_w,
+                                    int64_t T, int n_expert, int k) {
+    const int64_t t = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     if (t >= T) return;
-    const int lane = threadIdx.x & 31;
-    const float* lg = logits + t * (REG * 32);
-    float v[REG];
-#pragma unroll
-    for (int i = 0; i < REG; ++i) v[i] = lg[lane + i * 32];
-    float mx = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < REG; ++i) mx = fmaxf(mx, v[i]);
-    mx = refill_warp_max(mx);
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < REG; ++i) { v[i] = expf(v[i] - mx); sum += v[i]; }
-    const float rcp = 1.0f / refill_warp_sum(sum);
-#pragma unroll
-    for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
-    float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < TOPK; ++rank) {
-        float best = v[0];
-        int ex = lane;
-#pragma unroll
-        for (int i = 1; i < REG; ++i) if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
-#pragma unroll
-        for (int m = 16; m; m >>= 1) {
-            const float ob = __shfl_xor_sync(0xffffffffu, best, m);
-            const int oi = __shfl_xor_sync(0xffffffffu, ex, m);
-            if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
-        }
-        if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
-        if (lane == 0) ids[t * STRIDE + rank] = ex;
-        if (rank == lane) selected = best;
+    const int lane = threadIdx.x % 32;
+    const float* row = logits + t * n_expert;
+    const int32_t* keep = picks + t * k;
+    const int64_t dst = t * (k + 1);
+    float best = -INFINITY;
+    int expert = n_expert;
+    for (int e = lane; e < n_expert; e += 32) {
+        bool chosen = false;
+        for (int j = 0; j < k; ++j) chosen |= keep[j] == e;
+        if (!chosen && row[e] > best) { best = row[e]; expert = e; }
     }
-    float r_best = v[0];
-    int r_ex = lane;
-#pragma unroll
-    for (int i = 1; i < REG; ++i) if (v[i] > r_best) { r_best = v[i]; r_ex = lane + i * 32; }
-#pragma unroll
-    for (int m = 16; m; m >>= 1) {
-        const float ob = __shfl_xor_sync(0xffffffffu, r_best, m);
-        const int oi = __shfl_xor_sync(0xffffffffu, r_ex, m);
-        if (ob > r_best || (ob == r_best && oi < r_ex)) { r_best = ob; r_ex = oi; }
+    for (int d = 16; d > 0; d >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, best, d);
+        const int e = __shfl_xor_sync(0xffffffffu, expert, d);
+        if (other > best || (other == best && e < expert)) { best = other; expert = e; }
     }
-    selected_sum = fmaxf(refill_warp_sum(selected_sum), 6.103515625e-5f);
-    if (lane < TOPK) wout[t * STRIDE + lane] = selected / selected_sum;
+    if (lane < k) {
+        ids[dst + lane] = keep[lane];
+        weights[dst + lane] = selected[t * k + lane];
+    }
     if (lane == 0) {
-        ids[t * STRIDE + TOPK] = r_ex;
-        wout[t * STRIDE + TOPK] = 0.0f;
-        if (refill_w != nullptr) refill_w[t] = r_best / selected_sum;
+        ids[dst + k] = expert;
+        weights[dst + k] = 0.0f;
+        if (refill_w) {
+            const float ref = row[keep[0]];
+            float sum = 0.0f;
+            for (int j = 0; j < k; ++j) sum += expf(row[keep[j]] - ref);
+            refill_w[t] = expf(best - ref) / sum;
+        }
     }
 }
 
@@ -428,25 +399,10 @@ __global__ void razor_refill_stats_add_kernel(const float* __restrict__ Dm, cons
 
 }  // namespace
 
-void route_refill(const float* logits, int32_t* ids, float* weights, float* refill_w, int64_t T, int64_t n_expert, int K,
-                  void* stream) {
-    if (n_expert == 256 && K == 8)
-        route_refill_kernel<8, 8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
-            logits, ids, weights, refill_w, T);
-    else if (n_expert == 512 && K == 10)
-        route_refill_kernel<16, 10><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
-            logits, ids, weights, refill_w, T);
-    else if (n_expert == 256 && K == 10)
-        route_refill_kernel<8, 10><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
-            logits, ids, weights, refill_w, T);
-    else if (n_expert == 512 && K == 8)
-        route_refill_kernel<16, 8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
-            logits, ids, weights, refill_w, T);
-    else {
-        basalt::log::error("basalt", "prefill route_refill: unsupported n_expert=%lld K=%d",
-                           (long long) n_expert, K);
-        std::exit(1);
-    }
+void route_refill(const float* logits, const int32_t* picks, const float* selected, int32_t* ids, float* weights,
+                  float* refill_w, int64_t T, int64_t n_expert, int k, void* stream) {
+    route_refill_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+        logits, picks, selected, ids, weights, refill_w, T, (int) n_expert, k);
     if (const auto status = cudaGetLastError(); status != cudaSuccess) {
         basalt::log::error("basalt prefill", "route_refill: %s", cudaGetErrorString(status));
         std::exit(1);
