@@ -16,6 +16,8 @@ bool native_router_supported(int64_t n_expert, int64_t k);
 void native_router(const float* logits, int32_t* ids, float* weights, int n_expert, int k, void* stream);
 /// n_tok rows at once (logits [n,n_expert], ids/weights [n,k]); each row exactly as the single call.  `norm` false: the k
 /// weights are the softmax probabilities as they are, not renormalised to sum to one.
+void mask_router_logits(float* logits, const uint8_t* eligible, int n_tok, int n_expert, void* stream);
+
 void native_router_multi(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, void* stream,
                          bool norm = true);
 /// Where native_router_plan writes the plan of a window whose routed experts are all resident (resident_plan's

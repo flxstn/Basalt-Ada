@@ -145,6 +145,7 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        if (expert_mask_device) cudaFree(expert_mask_device);
         for (cudaEvent_t event : loan_return_.events) cudaEventDestroy(event);
         if (loan_return_.stream != nullptr) cudaStreamDestroy(loan_return_.stream);
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
@@ -192,6 +193,8 @@ void QfnEngine::at_exit() {
     (void) xq_drain();
     for (int st = 0; st < std::max(n_stages, 1); ++st)
         for (const std::string& r : stage_ver(st).route_report()) basalt::log::info("basalt serve", "%s", r.c_str());
+    save_razor_stats("exit");
+    save_expert_stats("exit");
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 
@@ -235,11 +238,31 @@ std::string QfnEngine::info_words() {
 // here, and the shared server takes over (it says READY once the sessions are prepared).
 int QfnEngine::init() {
     (void) home_dev();   // capture CUDA0 here, on the engine's own thread, before a stage's OnDevice can make the first call
+    if (!o.razor_stats_save.empty() &&
+        ((g.n_expert != 256 && g.n_expert != 512) || (g.n_expert_used != 8 && g.n_expert_used != 10) || !g.norm_topk)) {
+        basalt::log::error("basalt serve", "RAZOR refill telemetry needs a normalized 8- or 10-pick router with 256 or 512 experts");
+        return 1;
+    }
     if (const int code = init_prompt()) return code;
+    if (!o.expert_stats_save.empty()) {
+        if (n_stages > 1 || pipe_on || g.dense() || !stages.empty()) {
+            basalt::log::error("basalt serve", "expert telemetry requires one MoE GPU and one verifier");
+            return 1;
+        }
+        ver.set_expert_stats(true);
+    }
     if (const int code = init_verify()) return code;
     if (const int code = init_tiers()) return code;
     if (const int code = init_memory()) return code;
     if (const int code = capture_windows()) return code;
+    if (!o.expert_stats_save.empty() && !sp.expert_stats_enable()) {
+        basalt::log::error("basalt serve", "prefill: expert telemetry buffer allocation failed");
+        return 1;
+    }
+    if (!o.razor_stats_save.empty() && !sp.razor_stats_enable()) {
+        basalt::log::error("basalt serve", "prefill: RAZOR telemetry buffer allocation failed");
+        return 1;
+    }
     return init_slots();   // (it reads what the tiers and the windows set: the adaptive tier, the window width)
 }
 
