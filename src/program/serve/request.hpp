@@ -27,6 +27,7 @@ protected:
     int req_top_k{};
     unsigned long long req_seed{};
     bool req_seed_given{};
+    bool req_verify_full{};
     float req_min_p{};
     float req_penalty_repeat{};
     float req_penalty_freq{};
@@ -177,6 +178,7 @@ protected:
     Flow complete();
     template <class B> Flow decode_loop(B& b);
     virtual bool parse_begin() { return true; }
+    virtual bool supports_full_verification() const { return false; }
     virtual float default_relax() const { return 0.0f; }
     // ---- the end of a request
     virtual Flow complete_begin() { return Flow::proceed; }

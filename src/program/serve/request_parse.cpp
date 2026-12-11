@@ -23,7 +23,7 @@ Flow Request::parse() {
     max_new = std::strtoll(runtime_.line.c_str() + (geni ? 5 : 4), &endp, 10);
     // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
     // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
-    // only).  Absent keys keep today's behavior: greedy, no penalties.
+    // only). verify_full=1 submits the full draft in the single-session experiment.
     req_temperature = 0.0f;
     req_think_temperature = -1.0f;
     req_think_close = -1;
@@ -33,6 +33,7 @@ Flow Request::parse() {
     req_top_k = 0;    // absent: no top-k limit (the whole vocabulary)
     req_seed = 0;
     req_seed_given = false;   // absent: a seed from the clock
+    req_verify_full = false;
     req_min_p = 0.0f;
     req_penalty_repeat = 1.0f;
     req_penalty_freq = 0.0f;
@@ -119,6 +120,14 @@ Flow Request::parse() {
             else if (key == "sm_f") req_smooth_factor = fv;
             else if (key == "sm_c") req_smooth_curve = fv;
             else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
+            else if (key == "verify_full") {
+                const std::string value = tok.substr(eq + 1);
+                if (value != "0" && value != "1") {
+                    std::printf("ERR verify_full expects 0 or 1\n");
+                    return Flow::next;
+                }
+                req_verify_full = value == "1";
+            }
             else if (key == "relax") req_relax = fv;
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
@@ -128,6 +137,11 @@ Flow Request::parse() {
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
             // unknown keys are skipped: the ids start at the first token without '='
         }
+    }
+
+    if (req_verify_full && (!supports_full_verification() || req_ppl >= 0 || req_score >= 0)) {
+        std::printf("ERR verify_full requires single-session speculative generation\n");
+        return Flow::next;
     }
 
     // a sampling value out of range is refused, never changed (the server refuses it first: config.checked_sampling)
