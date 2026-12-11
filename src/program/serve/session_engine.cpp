@@ -1358,7 +1358,7 @@ public:
     }
     int max_window() const { return rt_.session().max_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
-    bool supports_full_verification() const override { return runtime_.o.batch <= 0 && max_window() > 1; }
+    bool supports_full_verification() const override { return runtime_.o.batch <= 1 && runtime_.admit_slot < 0 && max_window() > 1; }
     int draft_window() {
         if (n_draft_ > 0 && conf_[0] > 1.5f)
             return (int) std::max<int64_t>(1, std::min<int64_t>(n_draft_ + 1, most_rows()));
