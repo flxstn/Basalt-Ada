@@ -1242,7 +1242,9 @@ struct Req { const char* suf; };    const WeightRef* w_idxk = v.get("indexer.k_p
 // as f32 would walk 2x its length inside the arena without faulting.
 if (w_idxk->kind != WeightKind::Bf16InF32 || w_idxq->kind != WeightKind::Bf16InF32) {        err = v.name("indexer.*_proj.weight") + " must be engine form 1 (bf16); they are " +              std::to_string((int) w_idxk->kind) + " and " + std::to_string((int) w_idxq->kind);        return false;    }
 // ---- 1. the three activation formats, once each
-if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
+const bool k_bf16 = !w_attnk->native_data && w_attnk->kind == WeightKind::Bf16InF32 && w_attnk->data != nullptr;
+const bool v_bf16 = !w_attnv->native_data && w_attnv->kind == WeightKind::Bf16InF32 && w_attnv->data != nullptr;
+if ((!w_attnk->native_data && !k_bf16) || (!w_attnv->native_data && !v_bf16) || !w_attnq->native_data) {
         quantize_q8_K(x, b.x_q8k, g.n_embd, stream);
         quantize_q8_0(x, b.x_q8_0, g.n_embd, stream);
     }
@@ -1264,13 +1266,26 @@ if (!w_attnk->native_data || !w_attnv->native_data || !w_attnq->native_data) {
         if (cudaMemcpyAsync(st.step, st.host_step, qsa_step_bytes(), cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess ||            cudaMemcpyAsync(st.pos_dev, st.host_pos, (size_t) g.n_head * 4, cudaMemcpyHostToDevice,                            (cudaStream_t) stream) != cudaSuccess) {            err = "qsa_layer: the step-state upload failed";            return false;        }    }
 // ---- 3. the indexer's RAW key: appended before any norm, pooled later once per block
 project_bf16(x, (const uint16_t*) w_idxk->data, b.idx_raw, g.n_embd, g.idx_key_dim, stream);
-// ---- 4. K and V, in Q8_K, then norm and rotate K only
-SForm f_k, f_v, f_o, f_q;    if (!sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;    if (!sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;    Planes p_k, p_v, p_o, p_q;    if (!plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;    if (!plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
+// ---- 4. K and V, in Q8_K (or native / BF16), then norm and rotate K only
+SForm f_k, f_v, f_o, f_q;
+    if (!k_bf16 && !sform_of(*w_attnk, f_k, v.name("attn_k.weight"), err)) return false;
+    if (!v_bf16 && !sform_of(*w_attnv, f_v, v.name("attn_v.weight"), err)) return false;
+    if (!sform_of(*w_attno, f_o, v.name("attn_output.weight"), err)) return false;
+    if (!sform_of(*w_attnq, f_q, v.name("attn_q.weight"), err)) return false;
+    Planes p_k, p_v, p_o, p_q;
+    if (!k_bf16 && !plane_ptrs(*w_attnk, v.name("attn_k.weight"), p_k, err)) return false;
+    if (!v_bf16 && !plane_ptrs(*w_attnv, v.name("attn_v.weight"), p_v, err)) return false;
+    if (!plane_ptrs(*w_attno, v.name("attn_output.weight"), p_o, err)) return false;
+    if (!plane_ptrs(*w_attnq, v.name("attn_q.weight"), p_q, err)) return false;
 // k and v, with the activation THIS layer's tensors ask for.  Both are K-quants in every QSA layer of this
 // artifact, but the dispatch is here for the same reason it is in `gdn_layer`: the pack decides per tensor,
 // and "it happens to be uniform here" is the assumption that was wrong for `attn_q`.
-if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
-    if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
+if (k_bf16) {
+        project_bf16(x, (const uint16_t*) w_attnk->data, b.kcur, g.n_embd, g.n_head_kv * g.head_dim, stream);
+    } else if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_k.weight"), stream, err, x)) return false;
+    if (v_bf16) {
+        project_bf16(x, (const uint16_t*) w_attnv->data, b.vcur, g.n_embd, g.n_head_kv * g.head_dim, stream);
+    } else if (!gemv_quantized(*w_attnv, p_v, f_v, b.x_q8_0, b.x_q8k, b.vcur, g.n_embd, g.n_head_kv * g.head_dim,                        v.name("attn_v.weight"), stream, err, x, w_attnk->native_data && w_attnv->native_data)) return false;
     dump_slot(dump, g, layer, b.vcur,                            (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim,                            (uint64_t) g.n_head_kv * g.head_dim, stream);
     if (!normalize_rotate(b.kcur, w_kn, (int) g.n_head_kv, (int) g.head_dim)) return false;
 // ---- 5. into the cache, and the indexer's append (which pools AND rotates on a block completion).

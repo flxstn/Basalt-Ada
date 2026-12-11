@@ -13,6 +13,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -44,7 +45,41 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
-    if (m.qsa_bf16) {
+    const auto resident_bf16 = [](const core::WeightRef* w) {
+        return !w->native_data && !w->i8 && w->kind == core::WeightKind::Bf16InF32 && w->data;
+    };
+    if (resident_bf16(wk) || resident_bf16(wv)) {
+        const auto epi = m.qsa_bf16 ? i8::Epilogue::StoreBF16 : i8::Epilogue::Store;
+        void* q = m.qsa_bf16 ? static_cast<void*>(m.Qfb) : m.Qf;
+        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, q}}, err, epi))
+            return false;
+        const auto kv = [&](const char* name, const core::WeightRef* w, float* fp32, uint16_t* bf16) {
+            if (!resident_bf16(w))
+                return dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                                  {{name, w, m.qsa_bf16 ? static_cast<void*>(bf16) : fp32}}, err, epi);
+            // Attention's workspace is free until Q/K/V and the indexer projections have landed.
+            const int64_t values = T * w->ne1;
+            if (m.qsa_bf16 && m.attn_bytes < (size_t) values * sizeof(float)) {
+                err = "prefill: BF16 QSA projection exceeds the attention workspace";
+                return false;
+            }
+            float* dst = m.qsa_bf16 ? m.attn : fp32;
+            if (!bf16_proj(m.gemm, w, m.mixed_bf, dst, T, v.name(name), err)) return false;
+            if (m.qsa_bf16) basalt::kernels::f32_to_bf16_bulk(dst, bf16, values, m.cs);
+            return true;
+        };
+        if (!kv("attn_k.weight", wk, m.Kc, m.Kb) || !kv("attn_v.weight", wv, m.Vc, m.Vb) ||
+            !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T,
+                                  {{"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                     : indexer_bf16()))
+            return false;
+        if (m.qsa_bf16)
+            norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                      basalt::kernels::rope_scaling(), m.cs);
+        else
+            norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                      basalt::kernels::rope_scaling(), m.cs);
+    } else if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
         // are small)
