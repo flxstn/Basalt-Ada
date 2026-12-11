@@ -136,20 +136,6 @@ bool Prefill::razor_stats_read(std::vector<uint64_t>& counts, std::vector<double
     return true;
 }
 
-void Prefill::set_ple_warm(const int64_t* tokens, int64_t run_pos0, int64_t from, int64_t to) {
-    Impl& m = *impl_;
-    if (m.warm.fut.valid()) m.warm.fut.wait();
-    m.warm.pending = false;
-    if (m.ss == nullptr || !m.ss->ple.ready() || m.ss->ple.table == nullptr || from < 2) return;
-    const int64_t cap = (int64_t) (m.ss->ple.table->cache_rows() / (2 * basalt::kernels::PLE_N_HEADS));
-    to = std::min(to, from + cap);
-    if (to <= from) return;
-    m.warm.tok.assign(tokens + from - 2, tokens + to);
-    m.warm.run_pos0 = run_pos0;
-    m.warm.to = to;
-    m.warm.pending = true;
-}
-
 void Prefill::route_hist_reset() {
     Impl& m = *impl_;
     if (m.g == nullptr) return;
