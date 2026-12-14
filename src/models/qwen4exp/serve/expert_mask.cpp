@@ -1,5 +1,5 @@
 // src/models/qwen4exp/serve/expert_mask.cpp - load a static routed-expert mask.
-#include "qfn_engine.hpp"
+#include "engine.hpp"
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
@@ -125,9 +125,9 @@ bool parse_mask(const std::string& text, int64_t expect_layers, int64_t expect_e
 
 }  // namespace
 
-int QfnEngine::load_expert_mask() {
+int Engine::load_expert_mask() {
     if (o.expert_mask.empty()) return 0;
-    if (n_stages > 1 || pipe_on || g.dense() || !stages.empty()) {
+    if (n_stages > 1 || g.dense() || !stages.empty()) {
         basalt::log::error("basalt serve",
                            "expert-mask is implemented for one GPU and one verifier; layer split and pipelined windows are refused");
         return 1;

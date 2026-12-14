@@ -13,7 +13,6 @@
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_two_pass.hpp"
 #include "basalt/core/diag.hpp"
-#include "basalt/kernels/elementwise.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -45,48 +44,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
-    const auto resident_bf16 = [](const core::WeightRef* w) {
-        return !w->native_data && !w->i8 && w->kind == core::WeightKind::Bf16InF32 && w->data;
-    };
-    if (resident_bf16(wk) || resident_bf16(wv)) {
-        const auto epi = m.qsa_bf16 ? i8::Epilogue::StoreBF16 : i8::Epilogue::Store;
-        void* q = m.qsa_bf16 ? static_cast<void*>(m.Qfb) : m.Qf;
-        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, q}}, err, epi))
-            return false;
-        const auto kv = [&](const char* name, const core::WeightRef* w, float* fp32, uint16_t* bf16) {
-            if (!resident_bf16(w))
-                return dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                                  {{name, w, m.qsa_bf16 ? static_cast<void*>(bf16) : fp32}}, err, epi);
-            // Attention's workspace is free until Q/K/V and the indexer projections have landed.
-            const int64_t values = T * w->ne1;
-            if (m.qsa_bf16 && m.attn_bytes < (size_t) values * sizeof(float)) {
-                err = "prefill: BF16 QSA projection exceeds the attention workspace";
-                return false;
-            }
-            float* dst = m.qsa_bf16 ? m.attn : fp32;
-            if (!bf16_proj(m.gemm, w, m.mixed_bf, dst, T, v.name(name), err)) return false;
-            if (m.qsa_bf16) basalt::kernels::f32_to_bf16_bulk(dst, bf16, values, m.cs);
-            return true;
-        };
-        if (!kv("attn_k.weight", wk, m.Kc, m.Kb) || !kv("attn_v.weight", wv, m.Vc, m.Vb) ||
-            !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T,
-                                  {{"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
-            return false;
-        if (m.qsa_bf16)
-            norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
-                      basalt::kernels::rope_scaling(), m.cs);
-        else
-            norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
-                      basalt::kernels::rope_scaling(), m.cs);
-    } else if (m.qsa_bf16) {
+    if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
         // are small)
         if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
+                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16,
+                        m.mixed_bf) ||
             !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err, i8::Epilogue::Store, nullptr)
                      : indexer_bf16()))
             return false;
         norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
@@ -95,12 +61,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (idx_i8 && !g.native_dense) {
             if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
                             {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc},
-                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err))
+                             {"indexer.q_proj.weight", wiq, m.q_idx}, {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                            i8::Epilogue::Store, m.mixed_bf))
                 return false;
         } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
-                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err) ||
+                               {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}}, err,
+                               i8::Epilogue::Store, m.mixed_bf) ||
                    !(idx_i8 ? dense_proj(m.gemm, false, v, m.mixed_h, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                          {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                                                                          {"indexer.k_proj.weight", wik, m.idx_raw}}, err,
+                                                                        i8::Epilogue::Store, nullptr)
                             : indexer_bf16())) {
             return false;
         }
@@ -295,7 +264,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
-    // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV (or a shape it does not take): the
+    // accuracy but not bitwise (qsa_prompt_attn.hpp). For a shape it does not take: the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
     // V dequantized from its q4_0 blocks to fp16 at gather)
     // INT8 / FP16 KV without the rotation, and NVFP4 (fused, where q arrives unrotated): the gate runs in the
@@ -336,7 +305,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     }
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows
     if (!dense_proj(m.gemm, g.native_dense, v, rows_i8 ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err,
-                    i8::Epilogue::StoreBF16))
+                    i8::Epilogue::StoreBF16, nullptr))
         return false;
     ++qsa_index;
     return true;
