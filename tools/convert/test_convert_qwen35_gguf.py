@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
-from test_checkpoint import write_safetensors  # noqa: E402
+from test_checkpoint_qwen35 import VOCAB, write_drafter  # noqa: E402
 
 
 class Qwen35GgufTest(unittest.TestCase):
@@ -20,7 +20,7 @@ class Qwen35GgufTest(unittest.TestCase):
         return subprocess.run([sys.executable, "-B", str(HERE / "convert.py"), "--gguf", str(source), *map(str, args)],
                               capture_output=True, text=True)
 
-    def test_plain_dflash_uses_per_layer_windows_and_keeps_target_bytes(self):
+    def test_dflash2_preserves_target_bytes(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             gguf = GGUFWriter()
@@ -28,47 +28,26 @@ class Qwen35GgufTest(unittest.TestCase):
                 "general.architecture": "qwen35", "qwen35.block_count": 2, "qwen35.full_attention_interval": 1,
                 "qwen35.embedding_length": 256, "qwen35.feed_forward_length": 512,
                 "qwen35.attention.head_count": 2, "qwen35.attention.head_count_kv": 1, "qwen35.attention.key_length": 128,
-                "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": ["a", "b", "ab"],
+                "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": ["a", "b", "ab"] + [str(i) for i in range(3, VOCAB)],
                 "tokenizer.ggml.merges": ["a b"],
             }.items():
                 gguf.add(key, value)
-            source_matrices = {"token_embd.weight": ("Q4_K", bytes(range(144)) * 3),
-                               "output.weight": ("Q6_K", bytes(range(210)) * 3)}
+            source_matrices = {"token_embd.weight": ("Q4_K", bytes(range(144)) * VOCAB),
+                               "output.weight": ("Q6_K", bytes(range(210)) * VOCAB)}
             for name, (kind, raw) in source_matrices.items():
-                gguf.add_raw(name, [256, 3], kind, raw)
+                gguf.add_raw(name, [256, VOCAB], kind, raw)
             for name in ("output_norm.weight", "blk.0.attn_norm.weight", "blk.1.attn_norm.weight"):
                 gguf.add_raw(name, [256], "F32", struct.pack("<f", 1.0) * 256)
             source = gguf.write(path / "small.gguf")
             pack = path / "small.basalt"
-            config = {
-                "architectures": ["DFlashDraftModel"], "vocab_size": 3, "hidden_size": 256, "intermediate_size": 512,
-                "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 128, "num_hidden_layers": 2,
-                "layer_types": ["sliding_attention", "full_attention"], "sliding_window": 32, "hidden_act": "silu",
-                "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10000000},
-                "dflash_config": {"block_size": 16, "mask_token_id": 2, "target_layer_ids": [0, 1]},
-            }
-            (path / "config.json").write_text(json.dumps(config))
-            shapes = {"fc.weight": [256, 512], "hidden_norm.weight": [256], "norm.weight": [256]}
-            for layer in range(2):
-                shapes.update({f"layers.{layer}.{name}.weight": shape for name, shape in {
-                    "input_layernorm": [256], "post_attention_layernorm": [256],
-                    "self_attn.q_norm": [128], "self_attn.k_norm": [128],
-                    "self_attn.q_proj": [256, 256], "self_attn.k_proj": [128, 256],
-                    "self_attn.v_proj": [128, 256], "self_attn.o_proj": [256, 256],
-                    "mlp.gate_proj": [512, 256], "mlp.up_proj": [512, 256], "mlp.down_proj": [256, 512],
-                }.items()})
-            tensors = {}
-            for name, shape in shapes.items():
-                raw = struct.pack("<H", 0x3F80) * (shape[0] if len(shape) == 1 else shape[0] * shape[1])
-                tensors[name] = ("BF16", shape, raw)
-            write_safetensors(path / "model.safetensors", tensors)
+            write_drafter(path)
             result = self.run_convert(source, "--drafter", path, "--out", pack, "--workers", 2)
             self.assertEqual(result.returncode, 0, result.stderr)
             model = ModelFile(str(pack))
             meta = json.loads(model.read("meta"))
-            self.assertEqual(meta["gguf_kv"]["qwen35.dflash.attention.windows"], [32, 0])
+            self.assertEqual(meta["gguf_kv"]["qwen35.dflash.selector_rank"], 32)
             self.assertEqual(meta["tensors"]["dflash.fc.1.weight"]["shape"], [256, 256])
-            self.assertEqual(meta["tensors"]["dflash.blk.1.attn_v.weight"]["type"], "Q8_0")
+            self.assertEqual(meta["tensors"]["dflash.blk.0.attn_v.weight"]["type"], "Q8_0")
             gguf_bytes = model.read("gguf")
             for n, (kind, raw) in source_matrices.items():
                 t = meta["tensors"][n]
@@ -76,61 +55,6 @@ class Qwen35GgufTest(unittest.TestCase):
                 self.assertEqual(gguf_bytes[t["offset"]:t["offset"] + t["bytes"]], raw)
             verify = self.run_convert(source, "--verify", pack, "--drafter", path, "--workers", 2)
             self.assertEqual(verify.returncode, 0, verify.stdout + verify.stderr)
-            del tensors["layers.1.self_attn.k_norm.weight"]
-            write_safetensors(path / "model.safetensors", tensors)
-            fail = self.run_convert(source, "--drafter", path, "--out", path / "bad.basalt")
-            self.assertNotEqual(fail.returncode, 0)
-            self.assertIn("layers.1.self_attn.k_norm.weight", fail.stderr)
-
-    def test_plain_dflash_accepts_wider_attention_and_q6k_embeddings(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp)
-            gguf = GGUFWriter()
-            for key, value in {
-                "general.architecture": "qwen35", "qwen35.block_count": 2, "qwen35.full_attention_interval": 1,
-                "qwen35.embedding_length": 256, "qwen35.feed_forward_length": 512,
-                "qwen35.attention.head_count": 2, "qwen35.attention.head_count_kv": 2, "qwen35.attention.key_length": 128,
-                "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": ["a", "b", "ab"],
-                "tokenizer.ggml.merges": ["a b"],
-            }.items():
-                gguf.add(key, value)
-            raw = bytes(range(210)) * 3
-            gguf.add_raw("token_embd.weight", [256, 3], "Q6_K", raw)
-            for name in ("output_norm.weight", "blk.0.attn_norm.weight", "blk.1.attn_norm.weight"):
-                gguf.add_raw(name, [256], "F32", struct.pack("<f", 1.0) * 256)
-            source = gguf.write(path / "tied.gguf")
-            pack = path / "tied.basalt"
-            config = {
-                "architectures": ["DFlashDraftModel"], "vocab_size": 3, "hidden_size": 256, "intermediate_size": 512,
-                "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128, "num_hidden_layers": 2,
-                "layer_types": ["sliding_attention", "full_attention"], "sliding_window": 32, "hidden_act": "silu",
-                "rms_norm_eps": 1e-6, "rope_parameters": {"rope_theta": 10000000},
-                "dflash_config": {"block_size": 16, "mask_token_id": 2, "target_layer_ids": [0, 1]},
-            }
-            (path / "config.json").write_text(json.dumps(config))
-            shapes = {"fc.weight": [256, 512], "hidden_norm.weight": [256], "norm.weight": [256]}
-            for layer in range(2):
-                shapes.update({f"layers.{layer}.{name}.weight": shape for name, shape in {
-                    "input_layernorm": [256], "post_attention_layernorm": [256],
-                    "self_attn.q_norm": [128], "self_attn.k_norm": [128],
-                    "self_attn.q_proj": [512, 256], "self_attn.k_proj": [256, 256],
-                    "self_attn.v_proj": [256, 256], "self_attn.o_proj": [256, 512],
-                    "mlp.gate_proj": [512, 256], "mlp.up_proj": [512, 256], "mlp.down_proj": [256, 512],
-                }.items()})
-            tensors = {name: ("BF16", shape, struct.pack("<H", 0x3F80) * (shape[0] if len(shape) == 1 else shape[0] * shape[1]))
-                       for name, shape in shapes.items()}
-            write_safetensors(path / "model.safetensors", tensors)
-            result = self.run_convert(source, "--drafter", path, "--out", pack, "--workers", 2)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            meta = json.loads(ModelFile(str(pack)).read("meta"))
-            self.assertEqual(meta["tensors"]["dflash.blk.0.attn_q.weight"]["shape"], [256, 512])
-            self.assertEqual(meta["tensors"]["dflash.blk.0.attn_output.weight"]["shape"], [512, 256])
-            self.assertEqual(meta["tensors"]["token_embd.weight"]["type"], "Q6_K")
-            self.assertEqual(meta["tensors"]["output.weight"]["type"], "Q6_K")
-            gguf_bytes = ModelFile(str(pack)).read("gguf")
-            for name in ("token_embd.weight", "output.weight"):
-                t = meta["tensors"][name]
-                self.assertEqual(gguf_bytes[t["offset"]:t["offset"] + t["bytes"]], raw)
 
     def test_keep_mtp_validates_and_preserves_quantized_payloads(self):
         with tempfile.TemporaryDirectory() as tmp:

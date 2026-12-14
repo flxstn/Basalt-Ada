@@ -1450,9 +1450,7 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
             gs[k].pos0 = pos[k];
             gs[k].T = B;
             gs[k].hi = pos[k] + B;
-            gs[k].window = bd.plain && D.window > 0 ? D.window : bd.window;
-            gs[k].causal = bd.plain && D.window > 0;
-            gs[k].block = bd.plain && D.window == 0;
+            gs[k].window = bd.window;
             gs[k].cap = st.dctx_cap;
             gs[k].min_pos = std::clamp<int64_t>(st.dctx_from, 0, pos[k]);   // context below dctx_from is gone
             gs[k].pos_dev = captured ? b.pos0 : nullptr;
@@ -1505,14 +1503,6 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
         wg::gemm(c, hq, Rh, m.ws.w8, s);
     } else {
         prod(m, m.w.head, hq, b.hl, Rh, s);
-    }
-    if (bd.plain) {
-        for (int k = 0; k < S; ++k) {
-            const size_t h0 = skip0 ? 0 : (size_t) r0[k] + 1;
-            kernels::row_logprobs(b.hl + h0 * (size_t) nv, widths[k] - 1, nv, b.tok + r0[k] + 1, 1,
-                                  sts[k]->lp, b.lp_scratch, s);
-        }
-        return;
     }
     {   // the selector's projection of every row (BF16 weights) on the window gemm; wnorm already packed b.xq when head_wg
         wg::Call c;

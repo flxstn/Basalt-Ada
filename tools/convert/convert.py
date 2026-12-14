@@ -46,7 +46,7 @@ Inputs
 
 From a dense qwen35 GGUF
   --gguf FILE --out MODEL.basalt [--keep-mtp | --drafter DIR] [--name NAME] [--dry-run] [--force]
-                     text only: keep the original target encodings. --drafter adds plain DFlash from BF16 safetensors.
+                     text only: keep the original target encodings. --drafter adds DFlash 2 from BF16 safetensors.
 
 From an NVFP4 checkpoint (--sections-from with --checkpoint)
   --checkpoint DIR   NVIDIA Model Optimizer's NVFP4 safetensors (config.json, the model-NNNNN-of-NNNNN shards, the FP8
@@ -1055,7 +1055,7 @@ def convert_qwen35(a) -> None:
             embd = model.where["token_embd.weight"][1].type_name
             head = model.where["output.weight"][1].type_name
             if embd not in ("Q4_K", "Q6_K") or head != "Q6_K":
-                raise S.ConvertError("qwen35: plain DFlash requires a Q4_K or Q6_K embedding and a Q6_K output head")
+                raise S.ConvertError("qwen35: DFlash 2 requires a Q4_K or Q6_K embedding and a Q6_K output head")
             drafter = Drafter(a.drafter, target_kv=kv)
             kv.update(drafter.kv())
         name = a.name or kv.get("general.name") or A.gguf_stem(a.gguf[0])
@@ -2014,7 +2014,7 @@ def main():
     ap.add_argument("--keep-mtp", action="store_true", help="with a dense qwen35 --gguf: retain its named MTP layer")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
     ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
-    ap.add_argument("--verify", metavar="PACK.basalt", help="verify PACK against --gguf and the plain DFlash --drafter, if present")
+    ap.add_argument("--verify", metavar="PACK.basalt", help="verify PACK against --gguf and the DFlash 2 --drafter, if present")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
@@ -2095,8 +2095,7 @@ def main():
     ap.add_argument("--ngram-from-base", action="store_true",
                     help="with --exl3: the n-gram table is BASE's even when DIR holds ngram_embedding.safetensors")
     ap.add_argument("--workers", type=int, default=16, help="with --checkpoint or --exl3: converter processes")
-    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --gguf: a plain DFlash drafter; "
-                    "with a qwen35 --checkpoint: a DFlash 2 block drafter (z-lab's "
+    ap.add_argument("--drafter", metavar="DIR", help="with a qwen35 --gguf or --checkpoint: a DFlash 2 block drafter (z-lab's "
                     "DFlash2DraftModel safetensors and config.json) added as dflash.* tensors; with a gemma4 "
                     "--checkpoint: Google's assistant drafter added as assistant.* tensors; with --into a qwen4exp pack: "
                     "a DFlash 2 block drafter as the dflash2 section (its projections rounded to Q8_0); with --splice PACK and --out: "

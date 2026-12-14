@@ -104,15 +104,15 @@ def verify(pack: str, first_gguf, workers: int = 16, drafter_dir=None) -> bool:
 
         keep_mtp = any(n.startswith("mtp.") for n in meta["tensors"])
         source_kv = text_source(src, keep_mtp)
-        if meta.get("gguf_kv", {}).get("qwen35.dflash.plain"):
+        if meta.get("gguf_kv", {}).get("qwen35.dflash.block_count"):
             if not drafter_dir:
-                raise S.ConvertError("verifying a plain DFlash pack requires --drafter DIR")
+                raise S.ConvertError("verifying a DFlash 2 pack requires --drafter DIR")
             from checkpoint_qwen35 import Drafter
 
             drafter = Drafter(drafter_dir, target_kv=source_kv)
             source_kv.update(drafter.kv())
         elif drafter_dir:
-            raise S.ConvertError("the pack has no plain DFlash drafter")
+            raise S.ConvertError("the pack has no DFlash 2 drafter")
         sections = {"meta", "gguf", "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json",
                     "tokenizer/tokenizer.json"}
         if source_kv.get("tokenizer.chat_template"):
@@ -332,7 +332,7 @@ def verify(pack: str, first_gguf, workers: int = 16, drafter_dir=None) -> bool:
                     bad(f"{name}: bytes differ from the converted drafter source")
                 else:
                     checked += 1
-        print(f"plain DFlash: {checked}/{len(drafter.tensors)} tensors match the converted checkpoint")
+        print(f"DFlash 2: {checked}/{len(drafter.tensors)} tensors match the converted checkpoint")
 
     # summary by role
     role = defaultdict(lambda: [0, 0])

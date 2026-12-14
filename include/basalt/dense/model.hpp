@@ -83,13 +83,11 @@ struct Mtp {
 /// candidates at once; a selector walks one path through them.  The head is the target's.
 struct BlockDrafter {
     struct Layer {
-        int window = 0;
         const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
         const float *base_a = nullptr, *base_f = nullptr;   // the two convolutions' base kernels [2][2][n_embd]
         Linear q, k, v, o, gate, up, down, conv_a, conv_f;
     };
     bool present = false;
-    bool plain = false;
     int block = 0, mask_id = 0, conv_group = 0, rank = 0, top_k = 0, window = 0;
     int n_head = 0, n_kv = 0, head_dim = 0;
     float theta = 0.0f, eps = 1e-6f;

@@ -28,7 +28,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import multiprocessing
 import pathlib
 import re
@@ -709,15 +708,15 @@ DRAFTER_GLOBAL = {
 
 
 class Drafter:
-    """Block drafter projections in Q8_0 and RMS weights in F32, with DFlash 2's extra tensors when present."""
+    """A DFlash 2 block drafter (z-lab's DFlash2DraftModel safetensors) as `dflash.*` tensors: projections Q8_0 from
+    BF16, norms (plain RMS weights, no offset) and the convolutions' base kernels F32, the selector BF16."""
 
     def __init__(self, d, ck: C.Checkpoint | None = None, *, target_kv: dict | None = None):
         self.dir = pathlib.Path(d)
         self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
-        self.plain = target_kv is not None
         self.ubtree = self.config.get("architectures") == ["Qwen3UBTreeModel"]
         self.generated = {}
-        if not self.plain and not self.ubtree and self.config.get("architectures") != ["DFlash2DraftModel"]:
+        if not self.ubtree and self.config.get("architectures") != ["DFlash2DraftModel"]:
             raise S.ConvertError(f"{self.dir}: not a DFlash2DraftModel or Qwen3UBTreeModel")
         dc = self.config["dflash_config"]
         if self.ubtree:
@@ -728,32 +727,30 @@ class Drafter:
             dc.update(conv_kernel_size=0, conv_group_size=0, selector_rank=int(uc["rank"]), selector_top_k=int(uc["candidate_k"]))
             if not 1 <= dc["selector_top_k"] <= 64 or not 0 < dc["selector_rank"] <= 1024 or dc["selector_rank"] % 32:
                 raise S.ConvertError(f"{self.dir}: unsupported UBTree candidate count or rank")
-        if self.plain:
-            if self.config.get("architectures") != ["DFlashDraftModel"]:
-                raise S.ConvertError(f"{self.dir}: not a DFlashDraftModel")
-            expected = self.plain_shapes(target_kv)
+        if target_kv is not None:
+            if self.ubtree:
+                raise S.ConvertError("UBTree requires the target checkpoint's BF16 embedding")
+            width = target_kv["qwen35.embedding_length"]
+            vocab = len(target_kv["tokenizer.ggml.tokens"])
+            layers = target_kv["qwen35.block_count"]
         else:
-            if int(self.config["hidden_size"]) != int(ck.text["hidden_size"]) or int(self.config["vocab_size"]) != int(ck.text["vocab_size"]):
-                raise S.ConvertError(f"{self.dir}: the drafter's width or vocabulary differs from the model's")
-            if any(t < 0 or t >= int(ck.text["num_hidden_layers"]) for t in dc["target_layer_ids"]):
-                raise S.ConvertError(f"{self.dir}: a target layer past the model's layers")
-            if not self.ubtree and (self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}):
-                raise S.ConvertError(f"{self.dir}: only the non-causal sliding-window drafter is converted")
-            if self.ubtree and set(self.config.get("layer_types", [])) != {"full_attention"}:
-                raise S.ConvertError(f"{self.dir}: UBTree requires full-attention draft layers")
+            width = int(ck.text["hidden_size"])
+            vocab = int(ck.text["vocab_size"])
+            layers = int(ck.text["num_hidden_layers"])
+        if int(self.config["hidden_size"]) != width or int(self.config["vocab_size"]) != vocab:
+            raise S.ConvertError(f"{self.dir}: the drafter's width or vocabulary differs from the model's")
+        if any(t < 0 or t >= layers for t in dc["target_layer_ids"]):
+            raise S.ConvertError(f"{self.dir}: a target layer past the model's layers")
+        if not self.ubtree and (self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}):
+            raise S.ConvertError(f"{self.dir}: only the non-causal sliding-window drafter is converted")
+        if self.ubtree and set(self.config.get("layer_types", [])) != {"full_attention"}:
+            raise S.ConvertError(f"{self.dir}: UBTree requires full-attention draft layers")
         self.files, self.t = sorted(self.dir.glob("*.safetensors")), {}
         for f in self.files:
             head, base = S.read_safetensors_header(f)
             for k, v in sorted(((k, v) for k, v in head.items() if k != "__metadata__"), key=lambda kv: kv[1]["data_offsets"][0]):
                 a_, b_ = v["data_offsets"]
                 self.t[k] = (f, base + a_, v["dtype"], list(v["shape"]), b_ - a_)
-        if self.plain:
-            if self.t.keys() != expected.keys():
-                raise S.ConvertError(f"{self.dir}: missing {sorted(expected.keys() - self.t.keys())}, "
-                                     f"unexpected {sorted(self.t.keys() - expected.keys())}")
-            for name, (_, _, dtype, shape, size) in self.t.items():
-                if dtype != "BF16" or shape != expected[name] or size != 2 * math.prod(shape):
-                    raise S.ConvertError(f"{self.dir}: {name} must be BF16 with shape {expected[name]}")
         self.tensors, self.slices = {}, {}
         H = int(self.config["hidden_size"])
         if self.ubtree:
@@ -819,52 +816,17 @@ class Drafter:
                 raise S.ConvertError(f"{self.dir}: invalid UBTree depth scale shape")
             self.generated[f"dflash.selector.{dst}_scale"] = ("F32", [len(x)], np.exp(x).astype("<f4").tobytes())
 
-    def plain_shapes(self, target: dict) -> dict:
-        c, dc = self.config, self.config["dflash_config"]
-        h, ff, heads, kv_heads, dim, layers = (int(c[k]) for k in (
-            "hidden_size", "intermediate_size", "num_attention_heads", "num_key_value_heads", "head_dim", "num_hidden_layers"))
-        taps, types = dc["target_layer_ids"], c["layer_types"]
-        vocab = len(target["tokenizer.ggml.tokens"])
-        if (h != target["qwen35.embedding_length"] or ff != target["qwen35.feed_forward_length"] or
-                int(c["vocab_size"]) != vocab or not 0 <= int(dc["mask_token_id"]) < vocab or
-                layers <= 0 or len(types) != layers or not set(types) <= {"sliding_attention", "full_attention"} or
-                int(c["sliding_window"]) <= 0 or c.get("is_causal") is not None or c.get("attention_bias") or
-                c.get("hidden_act") != "silu" or not 2 <= int(dc["block_size"]) <= 16 or
-                not taps or taps != sorted(set(taps)) or taps[0] < 0 or taps[-1] >= target["qwen35.block_count"] or
-                min(h, ff, heads, kv_heads) <= 0 or heads % kv_heads or heads // kv_heads > 8 or
-                dim not in (128, 256) or ff % 32 or
-                kv_heads * dim > target["qwen35.attention.head_count_kv"] * target["qwen35.attention.key_length"]):
-            raise S.ConvertError(f"{self.dir}: incompatible plain DFlash configuration for the dense GGUF")
-        aq, kv_width = heads * dim, kv_heads * dim
-        expected = {"fc.weight": [h, h * len(taps)], "hidden_norm.weight": [h], "norm.weight": [h]}
-        for layer in range(layers):
-            for name, shape in {
-                "input_layernorm": [h], "post_attention_layernorm": [h],
-                "self_attn.q_norm": [dim], "self_attn.k_norm": [dim],
-                "self_attn.q_proj": [aq, h], "self_attn.k_proj": [kv_width, h],
-                "self_attn.v_proj": [kv_width, h], "self_attn.o_proj": [h, aq],
-                "mlp.gate_proj": [ff, h], "mlp.up_proj": [ff, h], "mlp.down_proj": [h, ff],
-            }.items():
-                expected[f"layers.{layer}.{name}.weight"] = shape
-        return expected
-
     def kv(self) -> dict:
         c, dc = self.config, self.config["dflash_config"]
         A = ARCH + ".dflash."
-        kv = {A + "block_count": int(c["num_hidden_layers"]), A + "block_size": int(dc["block_size"]),
+        return {A + "block_count": int(c["num_hidden_layers"]), A + "block_size": int(dc["block_size"]),
                 A + "mask_token_id": int(dc["mask_token_id"]), A + "target_layers": [int(x) for x in dc["target_layer_ids"]],
+                A + "conv_kernel": int(dc["conv_kernel_size"]), A + "conv_group": int(dc["conv_group_size"]),
+                A + "selector_rank": int(dc["selector_rank"]), A + "selector_top_k": int(dc["selector_top_k"]),
                 A + "sliding_window": int(c["max_position_embeddings"] if self.ubtree else c["sliding_window"]), A + "attention.head_count": int(c["num_attention_heads"]),
                 A + "attention.head_count_kv": int(c["num_key_value_heads"]), A + "attention.key_length": int(c["head_dim"]),
                 A + "feed_forward_length": int(c["intermediate_size"]),
                 A + "rope.freq_base": C.f32(c["rope_parameters"]["rope_theta"]), A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"])}
-        if self.plain:
-            kv[A + "plain"] = True
-            kv[A + "attention.windows"] = [int(c["sliding_window"]) if kind == "sliding_attention" else 0
-                                           for kind in c["layer_types"]]
-        else:
-            kv.update({A + "conv_kernel": int(dc["conv_kernel_size"]), A + "conv_group": int(dc["conv_group_size"]),
-                       A + "selector_rank": int(dc["selector_rank"]), A + "selector_top_k": int(dc["selector_top_k"])})
-        return kv
 
     def values(self, name) -> np.ndarray:
         f, off, dt, shape, n = self.t[self.tensors[name].src]
