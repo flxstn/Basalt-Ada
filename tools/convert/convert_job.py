@@ -91,6 +91,19 @@ class Job:
         self.dry = isinstance(writer, DryWriter)
         self.index: dict[str, bytes] = {}        # a dry run's dense indexes: the hc8 section's size comes from them
 
+    def tokenizer(self, kv, directory):
+        import tokenizer
+        tokenizer.extract_metadata(kv, directory)
+        for path in sorted((directory / "tokenizer").iterdir()):
+            if path.is_file():
+                self.file(f"tokenizer/{path.name}", path)
+
+    def gguf(self, parts, align=TENSOR_ALIGN):
+        t = time.time()
+        offsets = self.w.add_parts("gguf", parts, align)
+        self._report("gguf", self.w.entries[-1][2], time.time() - t)
+        return offsets
+
     def _report(self, name, nbytes, secs):
         mbs = nbytes / (1 << 20) / secs if secs > 0 else float("inf")
         print(f"  {name:<44} {nbytes / (1 << 30):9.3f} GiB {mbs:9.0f} MB/s", flush=True)

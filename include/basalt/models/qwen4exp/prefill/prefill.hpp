@@ -81,6 +81,19 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
+    bool expert_stats_enable();
+    /// Synchronizes streams and adds cumulative prefill telemetry into `counts` / `wsums` (`n_layers x n_expert`)
+    /// and `rows`. Does not reset or disable collection.
+    bool expert_stats_read(std::vector<uint64_t>& counts, std::vector<double>& wsums, int64_t& rows) const;
+
+    /// Opt-in prefill-only RAZOR refill mode: must be set before `bytes_needed`/`init` so prefill MoE buffers
+    /// reserve K+1 slots per token for the top-k experts plus the zero-weight refill expert.
+    static void set_razor_refill_mode(bool on);
+    static bool razor_refill_mode();
+    bool razor_stats_enable();
+    bool razor_stats_read(std::vector<uint64_t>& counts, std::vector<double>& wsums, std::vector<double>& sqsums,
+                          int64_t& rows) const;
+    void set_expert_mask(const uint8_t* mask);
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool tap_hc_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;

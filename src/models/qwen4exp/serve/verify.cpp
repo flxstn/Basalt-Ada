@@ -253,6 +253,7 @@ int Engine::init_verify() {
 }
 
 int Engine::capture_windows() {
+    if (const int code = load_expert_mask()) return code;
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
     ver_b.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };

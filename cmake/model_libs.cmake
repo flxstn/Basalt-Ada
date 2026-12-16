@@ -55,6 +55,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/serve.cpp
   src/models/qwen4exp/serve/solo.cpp
   src/models/qwen4exp/serve/vision.cpp
+  src/models/qwen4exp/serve/expert_mask.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
   src/models/qwen4exp/serve/tiers.cpp
   src/models/qwen4exp/serve/verify.cpp

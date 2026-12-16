@@ -31,6 +31,18 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false;
+    uint64_t* stats_cnt = nullptr;           // --expert-stats-save: cumulative activation counts [n_layers * n_expert]
+    double* stats_wsum = nullptr;            // --expert-stats-save: cumulative normalized routing weight sums
+    int64_t stats_n = 0, stats_rows = 0;
+    bool stats_on = false;
+    uint64_t* razor_cnt = nullptr;           // --razor-stats-save: prefill activation counts [n_layers * n_expert]
+    double* razor_wsum = nullptr;            // --razor-stats-save: prefill routing weight sums [n_layers * n_expert]
+    double* razor_sq = nullptr;              // --razor-stats-save: prefill squared refill damage sums [n_layers * n_expert]
+    int64_t razor_n = 0, razor_rows = 0;
+    bool razor_on = false;
+    float *refill_w = nullptr, *refill_selected = nullptr;
+    int32_t* refill_ids = nullptr;
+    const uint8_t* expert_mask = nullptr;
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
