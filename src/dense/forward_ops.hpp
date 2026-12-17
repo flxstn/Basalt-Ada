@@ -92,7 +92,7 @@ static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, flo
 // the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
 static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     const int H = m.g.n_embd;
-    kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, T, H, m.ws.tmp, s);
+    kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, tok, T, H, m.ws.tmp, s);
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {
@@ -331,7 +331,7 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
     a.tree_parent = tree_parent;
     if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
-    if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
+    if (st.alt_ready) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
 #if BASALT_CUDA_CC >= 90
     kernels::dec_gdn_rec(a, T, s);
 #else

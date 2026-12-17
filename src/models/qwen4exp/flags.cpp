@@ -125,6 +125,9 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
     case Flag::no_prompt_split: o.no_prompt_split = true; break;
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
+    case Flag::expert_mask: o.expert_mask = text; break;
+    case Flag::expert_stats_save: o.expert_stats_save = text; break;
+    case Flag::razor_stats_save: o.razor_stats_save = text; break;
     case Flag::expert_profile_save: o.expert_profile_save = text; break;
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;

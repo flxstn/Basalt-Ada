@@ -660,7 +660,7 @@ class Drafter:
     """A DFlash 2 block drafter (z-lab's DFlash2DraftModel safetensors) as `dflash.*` tensors: projections Q8_0 from
     BF16, norms (plain RMS weights, no offset) and the convolutions' base kernels F32, the selector BF16."""
 
-    def __init__(self, d, ck: C.Checkpoint):
+    def __init__(self, d, ck: C.Checkpoint | None = None, *, target_kv: dict | None = None):
         self.dir = pathlib.Path(d)
         self.config = json.loads((self.dir / "config.json").read_text(encoding="utf-8"))
         self.ubtree = self.config.get("architectures") == ["Qwen3UBTreeModel"]
@@ -676,9 +676,19 @@ class Drafter:
             dc.update(conv_kernel_size=0, conv_group_size=0, selector_rank=int(uc["rank"]), selector_top_k=int(uc["candidate_k"]))
             if not 1 <= dc["selector_top_k"] <= 64 or not 0 < dc["selector_rank"] <= 1024 or dc["selector_rank"] % 32:
                 raise S.ConvertError(f"{self.dir}: unsupported UBTree candidate count or rank")
-        if int(self.config["hidden_size"]) != int(ck.text["hidden_size"]) or int(self.config["vocab_size"]) != int(ck.text["vocab_size"]):
+        if target_kv is not None:
+            if self.ubtree:
+                raise S.ConvertError("UBTree requires the target checkpoint's BF16 embedding")
+            width = target_kv["qwen35.embedding_length"]
+            vocab = len(target_kv["tokenizer.ggml.tokens"])
+            layers = target_kv["qwen35.block_count"]
+        else:
+            width = int(ck.text["hidden_size"])
+            vocab = int(ck.text["vocab_size"])
+            layers = int(ck.text["num_hidden_layers"])
+        if int(self.config["hidden_size"]) != width or int(self.config["vocab_size"]) != vocab:
             raise S.ConvertError(f"{self.dir}: the drafter's width or vocabulary differs from the model's")
-        if any(t < 0 or t >= int(ck.text["num_hidden_layers"]) for t in dc["target_layer_ids"]):
+        if any(t < 0 or t >= layers for t in dc["target_layer_ids"]):
             raise S.ConvertError(f"{self.dir}: a target layer past the model's layers")
         if not self.ubtree and (self.config.get("is_causal") is not False or set(self.config.get("layer_types", [])) != {"sliding_attention"}):
             raise S.ConvertError(f"{self.dir}: only the non-causal sliding-window drafter is converted")
@@ -828,11 +838,8 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     ok = False
     try:
         with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool:
-            tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
-            for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
-                job.file(f"tokenizer/{p.name}", p)
-            t = time.time()
+            job.tokenizer(kv, pathlib.Path(tmp))
             parts, names, scale_n = [], [], {}
             for n, info in plan.tensors.items():
                 if info.type_name in ("Q8_0", "NVFP4_PLANES", "F8_E4M3"):
@@ -848,8 +855,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
             for n, info in (drafter.tensors.items() if drafter else []):
                 parts.append(Stream(info.expected_bytes(), drafter.chunks(n, pool)) if info.type_name == "Q8_0" else drafter.float_bytes(n))
                 names.append(n)
-            offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
-            job._report("gguf", w.entries[-1][2], time.time() - t)
+            offs = job.gguf(parts, TENSOR_ALIGN)
             mp = pathlib.Path(tmp) / "mmproj.gguf"
             mmproj(ck, mp, name)
             job.file("vision/mmproj", mp)

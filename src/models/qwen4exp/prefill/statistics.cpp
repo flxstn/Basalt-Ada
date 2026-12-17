@@ -14,6 +14,128 @@
 namespace basalt::prefill {
 using namespace detail;
 
+void Prefill::set_expert_mask(const uint8_t* mask) { impl_->expert_mask = mask; }
+
+bool Prefill::expert_stats_enable() {
+    Impl& m = *impl_;
+    if (m.g == nullptr) return false;
+    {
+        const core::OnDevice od(m.device);
+        const int64_t total = m.g->n_layers * m.g->n_expert;
+        if (m.stats_cnt == nullptr) {
+            if (cudaMalloc((void**) &m.stats_cnt, (size_t) total * sizeof(uint64_t)) != cudaSuccess) {
+                m.stats_cnt = nullptr;
+                m.stats_on = false;
+                return false;
+            }
+            m.owned.push_back(m.stats_cnt);
+        }
+        if (m.stats_wsum == nullptr) {
+            if (cudaMalloc((void**) &m.stats_wsum, (size_t) total * sizeof(double)) != cudaSuccess) {
+                m.stats_wsum = nullptr;
+                m.stats_on = false;
+                return false;
+            }
+            m.owned.push_back(m.stats_wsum);
+        }
+        cudaStreamSynchronize(m.cs);
+        cudaMemset(m.stats_cnt, 0, (size_t) total * sizeof(uint64_t));
+        cudaMemset(m.stats_wsum, 0, (size_t) total * sizeof(double));
+        m.stats_n = total;
+        m.stats_rows = 0;
+        m.stats_on = true;
+    }
+    if (next_ != nullptr && !next_->expert_stats_enable()) return false;
+    return true;
+}
+
+bool Prefill::expert_stats_read(std::vector<uint64_t>& counts, std::vector<double>& wsums, int64_t& rows) const {
+    const Impl& m = *impl_;
+    if (!m.stats_on || m.stats_cnt == nullptr || m.stats_wsum == nullptr) return false;
+    {
+        const core::OnDevice od(m.device);
+        cudaStreamSynchronize(m.cs);
+        std::vector<uint64_t> hc((size_t) m.stats_n);
+        std::vector<double> hw((size_t) m.stats_n);
+        if (basalt::core::device_copy(hc.data(), m.stats_cnt, (size_t) m.stats_n * sizeof(uint64_t),
+                                      cudaMemcpyDeviceToHost) != cudaSuccess ||
+            basalt::core::device_copy(hw.data(), m.stats_wsum, (size_t) m.stats_n * sizeof(double),
+                                      cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        if (counts.size() != hc.size()) counts.assign(hc.size(), 0ULL);
+        if (wsums.size() != hw.size()) wsums.assign(hw.size(), 0.0);
+        for (size_t i = 0; i < hc.size(); ++i) {
+            counts[i] += hc[i];
+            wsums[i] += hw[i];
+        }
+        rows = std::max(rows, m.stats_rows);
+    }
+    if (next_ != nullptr && !next_->expert_stats_read(counts, wsums, rows)) return false;
+    return true;
+}
+
+bool Prefill::razor_stats_enable() {
+    Impl& m = *impl_;
+    if (m.g == nullptr || !razor_refill_mode()) return false;
+    {
+        const core::OnDevice od(m.device);
+        const int64_t total = m.g->n_layers * m.g->n_expert;
+        auto alloc_buf = [&](auto*& ptr, size_t bytes) -> bool {
+            if (ptr != nullptr) return true;
+            if (cudaMalloc((void**) &ptr, bytes) != cudaSuccess) {
+                ptr = nullptr;
+                m.razor_on = false;
+                return false;
+            }
+            m.owned.push_back(ptr);
+            return true;
+        };
+        if (!alloc_buf(m.razor_cnt, (size_t) total * sizeof(uint64_t)) ||
+            !alloc_buf(m.razor_wsum, (size_t) total * sizeof(double)) ||
+            !alloc_buf(m.razor_sq, (size_t) total * sizeof(double)))
+            return false;
+        cudaStreamSynchronize(m.cs);
+        cudaMemset(m.razor_cnt, 0, (size_t) total * sizeof(uint64_t));
+        cudaMemset(m.razor_wsum, 0, (size_t) total * sizeof(double));
+        cudaMemset(m.razor_sq, 0, (size_t) total * sizeof(double));
+        m.razor_n = total;
+        m.razor_rows = 0;
+        m.razor_on = true;
+    }
+    if (next_ != nullptr && !next_->razor_stats_enable()) return false;
+    return true;
+}
+
+bool Prefill::razor_stats_read(std::vector<uint64_t>& counts, std::vector<double>& wsums,
+                               std::vector<double>& sqsums, int64_t& rows) const {
+    const Impl& m = *impl_;
+    if (!m.razor_on || m.razor_cnt == nullptr || m.razor_wsum == nullptr || m.razor_sq == nullptr) return false;
+    {
+        const core::OnDevice od(m.device);
+        cudaStreamSynchronize(m.cs);
+        std::vector<uint64_t> hc((size_t) m.razor_n);
+        std::vector<double> hw((size_t) m.razor_n), hq((size_t) m.razor_n);
+        if (basalt::core::device_copy(hc.data(), m.razor_cnt, (size_t) m.razor_n * sizeof(uint64_t),
+                                      cudaMemcpyDeviceToHost) != cudaSuccess ||
+            basalt::core::device_copy(hw.data(), m.razor_wsum, (size_t) m.razor_n * sizeof(double),
+                                      cudaMemcpyDeviceToHost) != cudaSuccess ||
+            basalt::core::device_copy(hq.data(), m.razor_sq, (size_t) m.razor_n * sizeof(double),
+                                      cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        if (counts.size() != hc.size()) counts.assign(hc.size(), 0ULL);
+        if (wsums.size() != hw.size()) wsums.assign(hw.size(), 0.0);
+        if (sqsums.size() != hq.size()) sqsums.assign(hq.size(), 0.0);
+        for (size_t i = 0; i < hc.size(); ++i) {
+            counts[i] += hc[i];
+            wsums[i] += hw[i];
+            sqsums[i] += hq[i];
+        }
+        rows = std::max(rows, m.razor_rows);
+    }
+    if (next_ != nullptr && !next_->razor_stats_read(counts, wsums, sqsums, rows)) return false;
+    return true;
+}
+
 void Prefill::route_hist_reset() {
     Impl& m = *impl_;
     if (m.g == nullptr) return;

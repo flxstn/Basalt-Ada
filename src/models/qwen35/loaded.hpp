@@ -80,15 +80,29 @@ private:
     void* upload(const GgufFile& gg, const TensorInfo& t, std::string& err);
     void queue(const GgufFile& gg, const TensorInfo& t, void* dst);
     const float* floats(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err);
-    const uint16_t* bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err);
+    const TensorInfo* find(const std::string& name, std::string& err) const;
+    const uint16_t* gate_pair(const GgufFile& gg, const std::string& p, int rows, int cols, std::string& err);
+    bool expand_gates(std::string& err);
     bool linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err);
 
     model::ModelDesc desc_;
     dense::ModelPtr model_;
     std::map<std::string, TensorInfo> tensors_;
+    struct Gate {
+        uint16_t* dst;
+        uint64_t bytes;
+        int type, rows, cols;
+    };
+    struct F32Gate {
+        uint16_t* dst;
+        float* src;
+        int64_t elems;
+    };
     struct Block {
         uint8_t* base = nullptr;
         uint64_t size = 0, used = 0;
+        std::vector<Gate> gates;
+        std::vector<F32Gate> f32_gates;
     };
     std::map<int, Block> blocks_;        // per CUDA device: its weights, one allocation
     size_t n_tensors_ = 0;

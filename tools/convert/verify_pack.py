@@ -109,7 +109,7 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, drafter_dir=None) -> bool:
     if "quantized_from" in json.loads(ModelFile(pack).read("meta")):
         import hy4flash_bf16
         return hy4flash_bf16.verify(pack, first_gguf, workers)
@@ -130,7 +130,9 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
     # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
     # sizes its tensors, so this cannot wait for src.
-    arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
+    source_arch = S.GGUFFile(paths[0]).metadata.get("general.architecture")
+    text_qwen35 = source_arch == "qwen35"
+    arch = A.Arch() if text_qwen35 else A.for_architecture(source_arch)
     # A pack built with --sections-from may carry an own-section tensor whose source shard stops after its header;
     # that absence is described, and those tensors' bytes are reported rather than compared. Only the sections the
     # build recorded as copied may be short: without that record (a build that did not use --sections-from) a short
@@ -138,8 +140,40 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
-    # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
-    arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
+    drafter = None
+    if drafter_dir and not text_qwen35:
+        raise S.ConvertError("--verify --drafter requires a dense qwen35 GGUF")
+    if text_qwen35:
+        from convert import json_safe
+        from gguf_qwen35 import MTP_OFFSET_NORMS, fold_mtp_norm, text_source
+
+        keep_mtp = any(n.startswith("mtp.") for n in meta["tensors"])
+        source_kv = text_source(src, keep_mtp)
+        if meta.get("gguf_kv", {}).get("qwen35.dflash.block_count"):
+            if not drafter_dir:
+                raise S.ConvertError("verifying a DFlash 2 pack requires --drafter DIR")
+            from checkpoint_qwen35 import Drafter
+
+            drafter = Drafter(drafter_dir, target_kv=source_kv)
+            source_kv.update(drafter.kv())
+        elif drafter_dir:
+            raise S.ConvertError("the pack has no DFlash 2 drafter")
+        sections = {"meta", "gguf", "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json",
+                    "tokenizer/tokenizer.json"}
+        if source_kv.get("tokenizer.chat_template"):
+            sections.add("tokenizer/chat_template.jinja")
+        if set(m.names()) != sections:
+            bad(f"qwen35 text pack sections: missing {sorted(sections - set(m.names()))}, "
+                f"unexpected {sorted(set(m.names()) - sections)}")
+            return False
+        kv = meta.get("gguf_kv", {})
+        if meta.get("arch") != source_arch or kv.get("general.name") != meta.get("name") or \
+                {k: v for k, v in kv.items() if k != "general.name"} != \
+                {k: json_safe(v) for k, v in source_kv.items() if k != "general.name"}:
+            bad("qwen35 text metadata differs from the normalized GGUF metadata")
+    else:
+        # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
+        arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
     # Pre-warm shard memmaps on the main thread so worker threads only read src._maps.
     for name, (_, _, p) in src.where.items():
         if name not in src.short and p not in src._maps:
@@ -225,6 +259,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                     continue           # served from `gguf`; meta.tensors places it
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
+        if text_qwen35 and (e.get("section", "gguf") != "gguf" or e["offset"] < 0 or e["bytes"] <= 0 or
+                            e["offset"] + e["bytes"] > m.section("gguf")[1]):
+            bad(f"{name}: tensor range is outside the gguf section")
+            continue
+        if drafter and name in drafter.tensors:
+            continue
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
     missing = [n for n in src.where if n not in where]
     if missing:
@@ -256,7 +296,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 q8_nb = (t.elements // 32) * 34
                 if e["type"] != "Q8_0" or e["type_id"] != 8 or [int(x) for x in e["shape"]] != [int(x) for x in t.shape] or e["bytes"] != q8_nb:
                     bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, expected Q8_0 {list(t.shape)} {q8_nb}")
-            elif e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+            elif (e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]
+                    or (text_qwen35 and e["type"] != t.type_name)):
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
@@ -287,7 +328,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     def one(name):
         if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
             return name, None
-        raw = np.asarray(src.bytes(name), dtype=np.uint8).reshape(-1)
+        raw = src.bytes(name)    # size_of's row geometry applies, so an own-section tensor reads whole rows
+        if text_qwen35 and name in MTP_OFFSET_NORMS:
+            raw = fold_mtp_norm(raw)
+        raw = np.asarray(raw, dtype=np.uint8).reshape(-1)
         t = src.where[name][1]
         conv_res = None
         raw_sha = None
@@ -332,6 +376,29 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             if done % 200 == 0:
                 print(f"  {done}/{len(todo)} tensors checked", flush=True)
     print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
+    if drafter:
+        from multiprocessing import Pool
+
+        with Pool(w) as pool:
+            checked = 0
+            for name, t in drafter.tensors.items():
+                e = meta["tensors"].get(name, {})
+                size = t.expected_bytes()
+                off = e.get("offset", -1)
+                if (e.get("type") != t.type_name or e.get("type_id") != t.type_id or e.get("shape") != t.ne or
+                        e.get("bytes") != size or e.get("section", "gguf") != "gguf" or off < 0 or
+                        off % TENSOR_ALIGN or off + size > m.section("gguf")[1]):
+                    bad(f"{name}: missing or invalid drafter tensor")
+                    continue
+                digest = hashlib.sha256()
+                parts = drafter.chunks(name, pool) if t.type_name == "Q8_0" else (drafter.float_bytes(name),)
+                for part in parts:
+                    digest.update(part)
+                if digest.hexdigest() != sha(section_view("gguf")[off:off + size]):
+                    bad(f"{name}: bytes differ from the converted drafter source")
+                else:
+                    checked += 1
+        print(f"DFlash 2: {checked}/{len(drafter.tensors)} tensors match the converted checkpoint")
 
     # summary by role
     role = defaultdict(lambda: [0, 0])
@@ -351,15 +418,17 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         print(f"  {k:<28} {n:>5} tensors {b / (1 << 30):>10.3f} GiB")
     print(f"  source: {len(src.where)} tensors, "
           f"{sum(arch.own_section_bytes(name, t) for name, (_, t, _) in src.where.items()) / (1 << 30):.3f} GiB;"
-          f" located {len(where)} (float tensors are in the dense pool and in gguf)")
+          f" located {len(where)}" + ("" if text_qwen35 else " (float tensors are in the dense pool and in gguf)"))
 
     # what the engine reads from the metadata and the tokenizer
     kv = meta.get("gguf_kv", {})
     toks = kv.get("tokenizer.ggml.tokens") or []
     if len(toks) != int(kv.get("hy_v4_flash.vocab_size", len(toks))):
         bad(f"vocabulary of {len(toks)} tokens, vocab_size {kv.get('hy_v4_flash.vocab_size')}")
-    for f in ("tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json",
-              "tokenizer/chat_template.jinja", "meta"):
+    required = ["tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json", "tokenizer/tokenizer.json", "meta"]
+    if not text_qwen35 or kv.get("tokenizer.chat_template"):
+        required.append("tokenizer/chat_template.jinja")
+    for f in required:
         if f not in m.sections:
             bad(f"no {f} section")
     if "tokenizer/vocab.json" in m.sections:
@@ -369,7 +438,10 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     if "tokenizer/chat_template.jinja" in m.sections and \
             m.read("tokenizer/chat_template.jinja").decode("utf-8") != kv.get("tokenizer.chat_template"):
         bad("tokenizer/chat_template.jinja differs from the GGUF's template")
-    if not meta.get("license", {}).get("text"):
+    if text_qwen35:
+        if meta.get("license", {}).get("name") != (source_kv.get("general.license") or None):
+            bad("meta.license differs from the source GGUF")
+    elif not meta.get("license", {}).get("text"):
         bad("meta.license has no text")
     eng = meta.get("engram")
     if eng and eng["bytes"] != m.section(eng["section"])[1]:
@@ -390,9 +462,11 @@ def _main(argv=None) -> int:
                     help="the source GGUF file(s), in shard order (repeat per shard)")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads for the hy4flash check (the standard path reads with its own pools)")
+    ap.add_argument("--drafter", metavar="DIR",
+                    help="the DFlash 2 drafter directory, for a qwen35 pack that carries one")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers)
+        ok = verify(a.pack, a.gguf, a.workers, a.drafter)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

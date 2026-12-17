@@ -475,6 +475,11 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
+    void set_expert_stats(bool on) { expert_stats_on_ = on; }
+    void record_expert_stats(int row_begin, int row_end, bool is_prefill);
+    bool read_expert_stats(std::vector<uint64_t>& pre_cnt, std::vector<double>& pre_wsum, int64_t& pre_rows,
+                           std::vector<uint64_t>& dec_cnt, std::vector<double>& dec_wsum, int64_t& dec_rows) const;
+    void set_expert_mask(const uint8_t* mask) { expert_mask_ = mask; }
     void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool tap_hc_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;
@@ -575,6 +580,13 @@ private:
         uint32_t spins = 0;
         std::chrono::steady_clock::time_point wait_t0, last_flush;
     } fl_;
+    bool expert_stats_on_ = false;
+    int32_t* stats_win_ids_ = nullptr;
+    float* stats_win_w_ = nullptr;
+    uint64_t *stats_pre_cnt_ = nullptr, *stats_dec_cnt_ = nullptr;
+    double *stats_pre_wsum_ = nullptr, *stats_dec_wsum_ = nullptr;
+    int64_t stats_pre_rows_ = 0, stats_dec_rows_ = 0;
+    const uint8_t* expert_mask_ = nullptr;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
