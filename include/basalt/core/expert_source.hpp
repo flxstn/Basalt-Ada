@@ -52,6 +52,10 @@ inline uint64_t cache_complement_stride(uint64_t bytes, uint64_t alignment) {
     return bytes + (alignment - bytes % alignment) % alignment;
 }
 
+inline bool in_pinned_prefix(uint64_t off, uint64_t bytes, uint64_t limit) {
+    return off <= limit && bytes <= limit - off;
+}
+
 /// Sentinel used by the pure complement planner for a blob that remains in the mmap fallback.
 inline constexpr uint64_t kNoCacheComplement = ~uint64_t{0};
 

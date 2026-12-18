@@ -671,7 +671,7 @@ bool FileExpertSource::offset_pinned(uint64_t off, uint64_t bytes) const {
     if (off >= complement_bytes_) return top_pinned_;
     if (!complement_pinned_ || complement_host_ == nullptr) return false;
     // a partial pin (CS-T): only the registered prefix
-    return !complement_partial_ || off + bytes <= complement_pin_limit_;
+    return !complement_partial_ || detail::in_pinned_prefix(off, bytes, complement_pin_limit_);
 }
 
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
