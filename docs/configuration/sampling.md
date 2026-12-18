@@ -40,6 +40,9 @@ A conversation whose last message is the assistant's own text (no tool calls), w
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
 off still opens a short thinking block, such a message stays a finished turn and the reply starts after it.
 
+For Edit and Continue on Qwen4, send the edited text as the final assistant message and set
+`"enable_thinking": false` or `"reasoning_effort": "none"` on that request. Append only the newly streamed text to the edit.
+
 ## Prompt progress
 
 A streamed Chat Completions request with `return_progress: true` (llama.cpp's field) gets `prompt_progress` on the chunks sent
