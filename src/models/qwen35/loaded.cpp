@@ -1,4 +1,6 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
+#include "basalt/kernels/dequant_bf16.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
 #include "basalt/core/alloc_granule.hpp"
@@ -52,7 +54,13 @@ bool block_meta(const GgufFile& gg, dense::BlockDrafter& d, int H, int n_layers,
 
 // The device bytes a weight takes: its payload in its card's weight block, 256-byte aligned (load_weights carves every
 // tensor from one allocation per card, so the planner counts exactly what the load takes).
-uint64_t weight_bytes(const TensorInfo& t) { return (tensor_payload_bytes(t) + 255) & ~(uint64_t) 255; }
+uint64_t align_weight(uint64_t bytes) { return (bytes + 255) & ~(uint64_t) 255; }
+
+uint64_t weight_bytes(const TensorInfo& t) {
+    const bool gate = t.name.ends_with(".ssm_alpha.weight") || t.name.ends_with(".ssm_beta.weight");
+    const bool expand = gate && (is_k_quant(t.type) || t.type == kTypeF32);
+    return align_weight(expand ? t.elements() * sizeof(uint16_t) : tensor_payload_bytes(t));
+}
 
 // Whether the load places tensor `name` on a card: the layers [lo, hi), and with lo == 0 the head and the drafter in use.
 bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
@@ -141,6 +149,7 @@ Loaded::~Loaded() {
     model_.reset();
     for (auto& [dev, b] : blocks_) {
         const core::OnDevice on(dev);
+        for (const auto& gate : b.f32_gates) cudaFree(gate.src);
         cudaFree(b.base);
     }
     if (embd_) cudaFreeHost(embd_);
@@ -240,8 +249,14 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     const int H = g.n_embd;
     // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
     // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
-    const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
+    const TensorInfo* te = find("token_embd.weight", err);
     if (!te) return false;
+    w.embd_row_bytes = matrix_row_bytes(*te, g.n_vocab, H);
+    if ((te->type != kTypeBf16 && !is_k_quant(te->type)) || w.embd_row_bytes == 0) {
+        err = "qwen35: token_embd.weight must be a BF16, Q4_K, Q5_K or Q6_K vocabulary matrix";
+        return false;
+    }
+    w.embd_type = (int) te->type;
     const uint64_t embd_bytes = tensor_payload_bytes(*te);
     core::LoadItem embd_it;
     embd_it.file = plan_file_;
@@ -265,7 +280,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     embd_ = embd.host;
     embd_dev_id_ = embd.device;
     plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
-    w.embd = static_cast<const uint16_t*>(embd.dev);
+    w.embd = embd.dev;
     if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
     stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone
@@ -414,6 +429,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     if (stage_.device >= 0 && !plan_stage_memory(stage_w, err)) return false;
+    reads.after_reads([this](std::string& error) { return expand_gates(error); });
     reads.append(plan_);
     if (stage_.device >= 0) reads.append(stage_plan_);
     return true;
@@ -562,7 +578,7 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
         if (!linear(gg, p + "attn_qkv", C, H, L.qkv, err) || !linear(gg, p + "attn_gate", VD, H, L.z, err) ||
             !linear(gg, p + "ssm_out", H, VD, L.out, err))
             return false;
-        L.w_ab = bf16_pair(gg, p + "ssm_alpha.weight", p + "ssm_beta.weight", (int64_t) HV * H, err);
+        L.w_ab = gate_pair(gg, p, HV, H, err);
         L.dt = floats(gg, p + "ssm_dt.bias", HV, err);
         L.ssm_a = floats(gg, p + "ssm_a", HV, err);
         L.conv = floats(gg, p + "ssm_conv1d.weight", (int64_t) C * g.gdn_conv, err);
@@ -709,20 +725,26 @@ const uint16_t* Loaded::bf16(const GgufFile& gg, const std::string& name, int64_
     return t ? (const uint16_t*) upload(gg, *t, err) : nullptr;
 }
 
-const TensorInfo* Loaded::need(const GgufFile& gg, const std::string& name, int type, int64_t elems, std::string& err) {
-    (void) gg;
+const TensorInfo* Loaded::find(const std::string& name, std::string& err) const {
     auto it = tensors_.find(name);
     if (it == tensors_.end()) {
         err = "qwen35: the pack has no " + name;
         return nullptr;
     }
-    const TensorInfo* t = &it->second;
+    return &it->second;
+}
+
+const TensorInfo* Loaded::need(const GgufFile& gg, const std::string& name, int type, int64_t elems, std::string& err) {
+    (void) gg;
+    const TensorInfo* t = find(name, err);
+    if (!t) return nullptr;
     if ((int) t->type != type || (int64_t) t->elements() != elems) {
         err = "qwen35: " + name + " is not the expected type and size";
         return nullptr;
     }
     return t;
 }
+
 
 // One allocation on the current device for the tensors the load places there (on_card's), carved by take().
 bool Loaded::reserve_block(const GgufFile& gg, const dense::Options& o, int lo, int hi, std::string& err) {
@@ -783,35 +805,96 @@ const float* Loaded::floats(const GgufFile& gg, const std::string& name, int64_t
     return t ? (const float*) upload(gg, *t, err) : nullptr;
 }
 
-// two BF16 tensors in one buffer, the first then the second
-const uint16_t* Loaded::bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err) {
-    const TensorInfo* ta = need(gg, a, kTypeBf16, elems, err);
-    const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, elems, err) : nullptr;
-    if (!tb) return nullptr;
-    void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
-    if (!d) return nullptr;
-    uint64_t at = 0;
-    for (const TensorInfo* t : {ta, tb}) {
-        queue(gg, *t, (char*) d + at);
-        at += tensor_payload_bytes(*t);
+// The alpha and beta rows are contiguous BF16 after loading, in the order stored in the pack.
+const uint16_t* Loaded::gate_pair(const GgufFile& gg, const std::string& p, int rows, int cols, std::string& err) {
+    const TensorInfo* alpha = find(p + "ssm_alpha.weight", err);
+    const TensorInfo* beta = alpha ? find(p + "ssm_beta.weight", err) : nullptr;
+    if (!beta) return nullptr;
+    for (const TensorInfo* t : {alpha, beta}) {
+        if ((t->type != kTypeBf16 && t->type != kTypeF32 && !is_k_quant(t->type)) ||
+            matrix_row_bytes(*t, rows, cols) == 0) {
+            err = "qwen35: " + t->name +
+                  " must be a BF16, F32, Q4_K, Q5_K or Q6_K gate matrix with the model's dimensions";
+            return nullptr;
+        }
     }
-    dev_bytes_ += at;
-    return (const uint16_t*) d;
+    const int64_t elems = (int64_t) rows * cols;
+    const uint64_t bytes = 2 * elems * sizeof(uint16_t);
+    auto* dst = static_cast<uint16_t*>(take(bytes, alpha->name, err));
+    if (!dst) return nullptr;
+    int device = 0;
+    cudaGetDevice(&device);
+    uint16_t* part = dst;
+    for (const TensorInfo* t : {alpha, beta}) {
+        if (t->type == kTypeF32) {
+            // F32 is wider than the BF16 destination; stage it, then round in expand_gates.
+            float* staged = nullptr;
+            if (cudaMalloc(&staged, (size_t) elems * sizeof(float)) != cudaSuccess) {
+                err = "qwen35: out of GPU memory staging " + t->name;
+                return nullptr;
+            }
+            queue(gg, *t, staged);
+            blocks_.at(device).f32_gates.push_back({part, staged, elems});
+        } else {
+            queue(gg, *t, part);
+            if (is_k_quant(t->type))
+                blocks_.at(device).gates.push_back({part, tensor_payload_bytes(*t), (int) t->type, rows, cols});
+        }
+        part += elems;
+    }
+    dev_bytes_ += bytes;
+    return dst;
 }
 
-// `<base>.weight` (Q8_0, NVFP4_PLANES or F8_E4M3, rows x cols) and, for the last two, its tensor scale `<base>.scale`
+bool Loaded::expand_gates(std::string& err) {
+    for (auto& [device, block] : blocks_) {
+        if (block.gates.empty() && block.f32_gates.empty()) continue;
+        const core::OnDevice on(device);
+        cudaError_t status = cudaSuccess;
+        if (!block.gates.empty()) {
+            uint64_t bytes = 0;
+            for (const Gate& gate : block.gates) bytes = std::max(bytes, gate.bytes);
+            void* scratch = nullptr;
+            status = cudaMalloc(&scratch, bytes);
+            if (status == cudaSuccess) {
+                for (const Gate& gate : block.gates) {
+                    // Copy the landed quantized blocks aside before writing the expanded matrix over them.
+                    status = cudaMemcpyAsync(scratch, gate.dst, gate.bytes, cudaMemcpyDeviceToDevice);
+                    if (status != cudaSuccess) break;
+                    kernels::dequant_bf16(gate.type, scratch, 0, gate.rows, gate.cols, gate.dst, nullptr);
+                }
+                if (status == cudaSuccess) status = cudaStreamSynchronize(nullptr);
+                const cudaError_t released = cudaFree(scratch);
+                if (status == cudaSuccess) status = released;
+            }
+        }
+        if (status == cudaSuccess) {
+            for (F32Gate& gate : block.f32_gates) {
+                kernels::f32_to_bf16_bulk(gate.src, gate.dst, gate.elems, nullptr);
+                const cudaError_t released = cudaFree(gate.src);
+                gate.src = nullptr;
+                if (status == cudaSuccess) status = released;
+            }
+        }
+        if (status != cudaSuccess) {
+            err = "qwen35: expanding the GDN gate weights on CUDA" + std::to_string(device) + ": " + cudaGetErrorString(status);
+            return false;
+        }
+        const size_t n = block.gates.size() + block.f32_gates.size();
+        basalt::log::info("basalt qwen35", "%zu GDN gate matrices expanded to BF16 on CUDA%d", n, device);
+    }
+    return true;
+}
+
+// `<base>.weight` (rows x cols) and, for NVFP4_PLANES and F8_E4M3, its tensor scale `<base>.scale`
 // (F32 [1]; the F8 head's may be F32 [rows], a scale per row)
 bool Loaded::linear(const GgufFile& gg, const std::string& base, int64_t rows, int64_t cols, dense::Linear& l, std::string& err) {
-    auto it = tensors_.find(base + ".weight");
-    if (it == tensors_.end()) {
-        err = "qwen35: the pack has no " + base + ".weight";
-        return false;
-    }
-    const int type = (int) it->second.type;
-    if (err = linear_type_error(base, it->second.type, rows, cols); !err.empty()) return false;
-    const TensorInfo* t = need(gg, base + ".weight", type, rows * cols, err);
-    if (!t || (int64_t) t->shape[0] != cols) {
-        if (err.empty()) err = "qwen35: " + base + ".weight has the wrong shape";
+    const TensorInfo* t = find(base + ".weight", err);
+    if (!t) return false;
+    const int type = (int) t->type;
+    if (err = linear_type_error(base, t->type, rows, cols); !err.empty()) return false;
+    if (matrix_row_bytes(*t, rows, cols) == 0) {
+        err = "qwen35: " + base + ".weight has the wrong shape";
         return false;
     }
     l.type = type;

@@ -25,6 +25,10 @@ bool Prefill::Run::Chunk::Experts::finish() {
     }
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
     if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
+    if (m.razor_on)
+        razor_refill_stats_add(m.Dm, m.slot_dev, m.ids, m.w, m.refill_w, T, (int) N, (int) m.g->n_expert_used,
+                               (int) K, (int) m.g->n_expert, m.razor_cnt + l * m.g->n_expert,
+                               m.razor_wsum + l * m.g->n_expert, m.razor_sq + l * m.g->n_expert, m.cs);
     if (fp4_fused_l && fp4::tma_fits((int) N, (int) FF)) {
         m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};   // the layer's hc write sums it
     } else {

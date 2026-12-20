@@ -208,7 +208,7 @@ Result Session::decode_window(const basalt::model::DecodeRequest& r) {
 // The rows each segment of the last window keeps: the drafter's length rule and draft share learn from them, then the
 // commit, beside the drafts when they follow (draft_batch waits for it), else at once.
 Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) {
-    if (static_cast<Session*>(sessions[0])->solo_now()) return e_.solo_kept(kept[0]);
+    if (static_cast<Session*>(sessions[0])->solo_now()) return e_.solo_kept(kept[0], static_cast<Session*>(sessions[0])->reading_);
     Engine& rt = e_;
     const int kc = static_cast<Session*>(sessions[0])->chain_;   // the window's chain: every session of a call ran on one
     Engine::Chain& ch = rt.chain(kc);
@@ -219,6 +219,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
         Session& s = *static_cast<Session*>(sessions[i]);
         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
         nk[i] = s.kept_ = kept[i];
+        rt.ver.record_expert_stats(s.r0_, s.r0_ + kept[i], s.reading_);
         const int a = kept[i] - 1, Tw = s.rows_;
         if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
         if (Tw > 1 && !s.reading_win_) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));

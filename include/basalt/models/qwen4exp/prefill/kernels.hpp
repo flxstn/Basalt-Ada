@@ -98,6 +98,20 @@ using kernels::gdn_work_bytes;
 /// the softmax probabilities as they are.
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm = true);
 /// hist[e] += the number of the `n` routed ids equal to e (ids outside [0, n_expert) are skipped).
+void route_stats_add(const int32_t* ids, const float* weights, int64_t n, uint64_t* counts, double* wsums,
+                     int n_expert, void* stream);
+/// Accumulate activation counts and normalized routing weight sums across `n_layers` from per-window staging
+/// buffers `[n_layers, max_t, k]` for rows `[row_begin, row_end)` into `[n_layers, n_expert]` accumulators.
+void route_stats_add_window(const int32_t* win_ids, const float* win_w, int n_layers, int max_t, int k,
+                            int row_begin, int row_end, uint64_t* counts, double* wsums, int n_expert,
+                            void* stream);
+
+void route_refill(const float* logits, const int32_t* picks, const float* selected, int32_t* ids, float* weights,
+                  float* refill_w, int64_t T, int64_t n_expert, int k, void* stream);
+void razor_refill_stats_add(const float* D, const int32_t* slot, const int32_t* ids, const float* weights,
+                            const float* refill_w, int64_t T, int N, int K, int k_stride, int n_expert,
+                            uint64_t* counts, double* wsums, double* sqsums, void* stream);
+
 void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, void* stream);
 /// Expert blob (the engine pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);

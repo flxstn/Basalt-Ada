@@ -325,6 +325,7 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
+    Flow decode_readout();
     Flow decode() override;
     Flow complete_begin() override;
     Flow make_room() override;
