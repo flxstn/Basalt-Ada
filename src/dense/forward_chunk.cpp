@@ -19,7 +19,7 @@ void chunk_start(Model& m, SessionState& st, const int32_t* tokens, const float*
         cudaMemcpyAsync(b.tmp, rows, (size_t) T * H * sizeof(float), cudaMemcpyHostToDevice, s);
     } else {
         cudaMemcpyAsync(b.tok, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, s);
-        kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, b.tok, T, H, b.tmp, s);
+        kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, b.tok, T, H, b.tmp, s);
     }
     kernels::to_bf16(b.tmp, residual(b), (int64_t) T * H, s);
     // the drafter's history needs the chunk's inputs: its next-token embeddings are the chunk's own rows 1..T-1

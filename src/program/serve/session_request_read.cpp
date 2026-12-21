@@ -472,6 +472,7 @@ bool SessionRequest::yield_admission() {
 }
 
 Flow SessionRequest::complete_begin() {
+    if (!cancelled && produced_n > 0 && runtime_.admit_slot < 0) rt_.session().request_completed();
     if (!basalt::core::diagnostics().decode_timing || windows == 0) return Flow::proceed;
     using Host = basalt::core::DecodeHostTiming;
     const double w = (double) windows;

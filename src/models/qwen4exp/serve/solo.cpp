@@ -210,7 +210,8 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
 
 // the rows the request keeps: the draft length rule learns from them, then they commit: the commit graph goes out once the
 // drafts' kernels are launched (solo_draft), or before whatever needs it first, so the draft runs ahead of it
-Result Engine::solo_kept(int keep) {
+Result Engine::solo_kept(int keep, bool prefill) {
+    ver.record_expert_stats(0, keep, prefill);
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);

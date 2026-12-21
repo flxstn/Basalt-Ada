@@ -35,6 +35,9 @@
 #include <utility>
 
 namespace basalt::prefill {
+
+void Prefill::set_razor_refill_mode(bool on) { detail::g_razor_refill = on; }
+bool Prefill::razor_refill_mode() { return detail::g_razor_refill; }
 using namespace detail;
 
 namespace detail {
@@ -265,7 +268,7 @@ bool fp4_every_layer() {
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && fp4::batch_supported() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
+    return !g_razor_refill && src && fused::built() && fp4::batch_supported() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
            (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
@@ -373,6 +376,11 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
+    if (g_razor_refill) {
+        a.take<float>(T, ok);
+        a.take<float>(T * (K - 1), ok);
+        a.take<int32_t>(T * (K - 1), ok);
+    }
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(mb.gu, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
@@ -477,6 +485,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
+        if (g_razor_refill) {
+            m.refill_w = c.take<float>(T, ok);
+            m.refill_selected = c.take<float>(T * (K - 1), ok);
+            m.refill_ids = c.take<int32_t>(T * (K - 1), ok);
+        }
         m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
         const MmqPlan& mp = mmq_plan();
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;

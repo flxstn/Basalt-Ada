@@ -567,6 +567,9 @@ private:
     bool xq_round(bool defer_copies = false);
     bool xq_advance(bool wait, bool defer_copies = false);
     bool xq_drain();
+    int64_t stats_completed_requests = 0;
+    void save_razor_stats(const char* why);
+    void save_expert_stats(const char* why);
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(const PfPart& p, int64_t live, int64_t& chunk);
@@ -698,7 +701,7 @@ private:
     std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
-    basalt::model::Result solo_kept(int keep);
+    basalt::model::Result solo_kept(int keep, bool prefill);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
     basalt::model::Result solo_draft_dmtp(int32_t anchor, int64_t pos);
@@ -795,6 +798,8 @@ private:
     int slots_running_ = 1;            ///< the slots of the last round
 
     int init_prompt();
+    uint8_t* expert_mask_device = nullptr;
+    int load_expert_mask();
     int init_verify();
     int init_tiers();
     int init_memory();
