@@ -1,22 +1,27 @@
 # AGENTS.md
 
-Basalt-Ada runs local inference on NVIDIA Ada Lovelace (`sm_89`) GPUs on Linux and Windows x64.
-Build and test with `-DCMAKE_CUDA_ARCHITECTURES=89`. The main GPU must be Ada. Mixture-of-experts models
-can also use system RAM and peer GPUs. The optional `-DPEER_AMPERE=ON` enables Ampere peer expert tiers only.
+This is the local `ada-extended` fork of `KurrynDev13/Basalt-Ada`, running on NVIDIA Ada Lovelace (`sm_89`, RTX 4070).
+Build with `-DCMAKE_CUDA_ARCHITECTURES=89`.
 
 The C++/CUDA engine is in `src/` and `include/`, with each model under `src/models/<model>`.
-The Python server in `serve/` provides OpenAI- and Anthropic-compatible APIs.
+The Python server is in `serve/`, and converters are in `tools/convert/`.
+
+## Scope of CONTRIBUTING.md
+
+`CONTRIBUTING.md` is upstream's guide for authoring new kernels, changing model code, or opening PRs against
+`KurrynDev13/Basalt-Ada`. **Do not follow `CONTRIBUTING.md`** when merging/installing upstream releases, doing
+local fork maintenance, or running the router. Upstream releases are already validated by the maintainer.
 
 ## Rules
 
-Follow [CONTRIBUTING.md](CONTRIBUTING.md) in full, along with these agent-specific rules.
-
-- **Preserve the fork's target.** Keep Ada as the main GPU target when integrating upstream work. Leave existing upstream architecture paths intact and verify that new kernels and their callers work on `sm_89`.
-- **Design the end state first.** Before writing code, design the architecture properly and read similar code. If a model already implements the feature, reuse that logic or make it shared. Do not propose features or improvements before testing them and checking the architecture.
-- **Flag odd numbers.** Sanity-check every result before reporting it (size against speed, run-to-run spread, earlier numbers) and report anything odd with its suspected cause.
-- **Read before answering.** Check the code, docs and existing results before stating a fact about Basalt.
-- **Prevent duplicate PRs and require evidence.** Before proposing or opening a PR, check open issues and PRs for the same work. Don’t claim ABBA or KLD validation is complete unless the underlying run evidence is available, verifiable, and tied to the candidate and baseline revisions.
+- **Upstream release updates.** Follow `~/.codex/skills/basalt-merge/SKILL.md` and run its pinned
+  `scripts/validate.py`. Do not configure `-DBUILD_TESTING=ON`, do not run `ctest`, do not run upstream
+  `serve/tests`, do not run ABBA/KLD/parity/microbench pipelines, and do not invent ad-hoc validation scripts.
+- **Preserve the fork's extensions.** Keep `--expert-mask`, `--expert-stats-save`, `--razor-stats-save`,
+  `GEN 1 readout=`, the dense Qwen3.5 GGUF converter path, and this `AGENTS.md` when merging upstream.
+- **Keep `main` mirroring upstream.** Local `main` tracks `upstream/main`; fork work lives on `ada-extended`.
+- **Never push or publish** (GitHub, HF, any remote) without the user's explicit approval.
+- **Do not restart the live router** unless explicitly asked.
 - **No amends, no force-pushes.** Always make new commits.
-- **PR merges.** Use rebase and merge so commit messages keep their titles (prefer rebase and merge for larger commits; squash is fine for smaller commits).
-- **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
+- **Read before answering.** Check the code before stating facts about Basalt.
 - **Don't write tools nobody asked for.**
