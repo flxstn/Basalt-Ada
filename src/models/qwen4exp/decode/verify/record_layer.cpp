@@ -155,7 +155,8 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
-    const bool router_hc = dec_hc_ffn && router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
+    const uint8_t* eligible = v_.expert_mask_ ? v_.expert_mask_ + l * NE : nullptr;
+    const bool router_hc = !eligible && dec_hc_ffn && router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -389,6 +390,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
                 bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                           NE, n, cs);
             }
+            if (eligible) mask_router_logits(v_.logits_, eligible, n, (int) NE, cs);
             if (route_planned) {
                 ResidentPlanArgs pa;
                 pa.res = v_.hits_.d_res + l * g.n_expert; pa.n_expert = (int) g.n_expert;
@@ -404,7 +406,7 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
     for (int t = 0; t < T; ++t) {
         MoEBuffers mb = ss.moe;
         mb.logits = v_.logits_ + t * NE; mb.ids = v_.ids_ + t * K; mb.weights = v_.w_ + t * K;
-        if (!moe_route(wt, g, l, K, mb, v_.mixed_ + t * N, cs, err, nullptr)) return false;
+        if (!moe_route(wt, g, l, K, mb, v_.mixed_ + t * N, cs, err, nullptr, eligible)) return false;
     }
     if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0) && n * (int) K <= kDmCap) {   // opt-in routing changes
         ResidentTabs held;
@@ -419,6 +421,12 @@ bool Verifier::WindowRecorder::pre(int64_t step) {
         if (v_.route_tail_skip_ > 0)   // then drop the tail experts no GPU holds
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
+    }
+    if (v_.expert_stats_on_ && v_.stats_win_ids_ != nullptr && v_.stats_win_w_ != nullptr) {
+        const size_t layer_off = (size_t) (l - v_.lb_) * (size_t) v_.max_t_ * (size_t) K;
+        const size_t cnt = (size_t) n * (size_t) K;
+        cudaMemcpyAsync(v_.stats_win_ids_ + layer_off, v_.ids_, cnt * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs);
+        cudaMemcpyAsync(v_.stats_win_w_ + layer_off, v_.w_, cnt * sizeof(float), cudaMemcpyDeviceToDevice, cs);
     }
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;

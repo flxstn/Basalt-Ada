@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 104acc5586bfc1f97ec665348cff4221f9a68cb7c6d8f44b398fbc031e32a0f9
+// table sha256 807b12e148ce2665cf5ff0dcff16f42b45fd9bba500850e0d425703d48ab685a
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -65,9 +65,11 @@ BASALT_FLAG(dump_routing, "--dump-routing", String, false, false, 0x1, 0x0, 0, "
 BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_mask, "--expert-mask", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_stats_save, "--expert-stats-save", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(force_zero_doorbell, "--force-zero-doorbell", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gap_warnings, "--gap-warnings", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu, "--gpu", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
@@ -128,6 +130,7 @@ BASALT_FLAG(prompt_cache_root, "--prompt-cache-root", I64, true, false, 0x0, 0x7
 BASALT_FLAG(prompt_replay, "--prompt-replay", Switch, false, false, 0x2, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(prompt_tight_staging, "--prompt-tight-staging", Switch, false, false, 0x200, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(ram_reserve_mib, "--ram-reserve-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(razor_stats_save, "--razor-stats-save", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(relaxed_drafting, "--relaxed-drafting", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(release_vram_commit, "--release-vram-commit", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(reproducible, "--reproducible", Switch, true, false, 0x0, 0x0, 0, "", "", "basalt")

@@ -1,5 +1,6 @@
 #include "basalt/core/device_copy.hpp"
 #include "common.hpp"
+#include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "expert_plan.hpp"
 #include "diagnostics.hpp"
@@ -147,6 +148,12 @@ Verifier::~Verifier() {
     if (arena_b_) cudaFree(arena_b_);
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
+    if (stats_win_ids_) cudaFree(stats_win_ids_);
+    if (stats_win_w_) cudaFree(stats_win_w_);
+    if (stats_pre_cnt_) cudaFree(stats_pre_cnt_);
+    if (stats_pre_wsum_) cudaFree(stats_pre_wsum_);
+    if (stats_dec_cnt_) cudaFree(stats_dec_cnt_);
+    if (stats_dec_wsum_) cudaFree(stats_dec_wsum_);
     if (lp_buf_) cudaFree(lp_buf_);
     if (h_commitb_) cudaFreeHost(h_commitb_);
     if (h_segb_) cudaFreeHost(h_segb_);
@@ -626,10 +633,88 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
     }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;
+    if (expert_stats_on_) {
+        const size_t n_stage_layers = (size_t) (le_ - lb_);
+        const size_t win_n = n_stage_layers * (size_t) max_t_ * (size_t) g.n_expert_used;
+        const size_t mat_n = n_stage_layers * (size_t) g.n_expert;
+        const bool ok_s =
+            cudaMalloc((void**) &stats_win_ids_, win_n * sizeof(int32_t)) == cudaSuccess &&
+            cudaMalloc((void**) &stats_win_w_, win_n * sizeof(float)) == cudaSuccess &&
+            cudaMalloc((void**) &stats_pre_cnt_, mat_n * sizeof(uint64_t)) == cudaSuccess &&
+            cudaMalloc((void**) &stats_pre_wsum_, mat_n * sizeof(double)) == cudaSuccess &&
+            cudaMalloc((void**) &stats_dec_cnt_, mat_n * sizeof(uint64_t)) == cudaSuccess &&
+            cudaMalloc((void**) &stats_dec_wsum_, mat_n * sizeof(double)) == cudaSuccess &&
+            cudaMemset(stats_win_ids_, 0, win_n * sizeof(int32_t)) == cudaSuccess &&
+            cudaMemset(stats_win_w_, 0, win_n * sizeof(float)) == cudaSuccess &&
+            cudaMemset(stats_pre_cnt_, 0, mat_n * sizeof(uint64_t)) == cudaSuccess &&
+            cudaMemset(stats_pre_wsum_, 0, mat_n * sizeof(double)) == cudaSuccess &&
+            cudaMemset(stats_dec_cnt_, 0, mat_n * sizeof(uint64_t)) == cudaSuccess &&
+            cudaMemset(stats_dec_wsum_, 0, mat_n * sizeof(double)) == cudaSuccess;
+        if (!ok_s) {
+            err = "verify: expert telemetry buffer allocation failed";
+            return false;
+        }
+        stats_pre_rows_ = 0;
+        stats_dec_rows_ = 0;
+    }
+
+
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
                  tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")
                                      : (all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : ""));
+    return true;
+}
+
+void Verifier::record_expert_stats(int row_begin, int row_end, bool is_prefill) {
+    if (!expert_stats_on_ || row_end <= row_begin || g_ == nullptr) return;
+    const OnDevice on_device(device_);
+    const int n_stage_layers = (int) (le_ - lb_);
+    uint64_t* cnt = is_prefill ? stats_pre_cnt_ : stats_dec_cnt_;
+    double* wsum = is_prefill ? stats_pre_wsum_ : stats_dec_wsum_;
+    if (stats_win_ids_ != nullptr && stats_win_w_ != nullptr && cnt != nullptr && wsum != nullptr) {
+        basalt::prefill::route_stats_add_window(stats_win_ids_, stats_win_w_, n_stage_layers, max_t_,
+                                                (int) g_->n_expert_used, row_begin, row_end, cnt, wsum,
+                                                (int) g_->n_expert, cs_);
+        if (is_prefill) stats_pre_rows_ += (int64_t) (row_end - row_begin);
+        else stats_dec_rows_ += (int64_t) (row_end - row_begin);
+    }
+    if (next_ != nullptr) next_->record_expert_stats(row_begin, row_end, is_prefill);
+}
+
+bool Verifier::read_expert_stats(std::vector<uint64_t>& pre_cnt, std::vector<double>& pre_wsum, int64_t& pre_rows,
+                                 std::vector<uint64_t>& dec_cnt, std::vector<double>& dec_wsum,
+                                 int64_t& dec_rows) const {
+    if (!expert_stats_on_ || g_ == nullptr) return false;
+    const size_t total = (size_t) g_->n_layers * (size_t) g_->n_expert;
+    if (pre_cnt.size() != total) pre_cnt.assign(total, 0ULL);
+    if (pre_wsum.size() != total) pre_wsum.assign(total, 0.0);
+    if (dec_cnt.size() != total) dec_cnt.assign(total, 0ULL);
+    if (dec_wsum.size() != total) dec_wsum.assign(total, 0.0);
+    {
+        const OnDevice on_device(device_);
+        cudaStreamSynchronize(cs_);
+        const size_t n_stage_layers = (size_t) (le_ - lb_);
+        const size_t mat_n = n_stage_layers * (size_t) g_->n_expert;
+        const size_t base = (size_t) lb_ * (size_t) g_->n_expert;
+        std::vector<uint64_t> hpc(mat_n), hdc(mat_n);
+        std::vector<double> hpw(mat_n), hdw(mat_n);
+        if (basalt::core::device_copy(hpc.data(), stats_pre_cnt_, mat_n * sizeof(uint64_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            basalt::core::device_copy(hpw.data(), stats_pre_wsum_, mat_n * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            basalt::core::device_copy(hdc.data(), stats_dec_cnt_, mat_n * sizeof(uint64_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+            basalt::core::device_copy(hdw.data(), stats_dec_wsum_, mat_n * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess)
+            return false;
+        for (size_t i = 0; i < mat_n; ++i) {
+            pre_cnt[base + i] += hpc[i];
+            pre_wsum[base + i] += hpw[i];
+            dec_cnt[base + i] += hdc[i];
+            dec_wsum[base + i] += hdw[i];
+        }
+        pre_rows = std::max(pre_rows, stats_pre_rows_);
+        dec_rows = std::max(dec_rows, stats_dec_rows_);
+    }
+    if (next_ != nullptr && !next_->read_expert_stats(pre_cnt, pre_wsum, pre_rows, dec_cnt, dec_wsum, dec_rows))
+        return false;
     return true;
 }
 

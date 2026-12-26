@@ -233,6 +233,200 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
         default: prefill_flash::route(logits, ids, weights, T, n_expert, k, stream, norm);
     }
 }
+namespace {
+__global__ void route_stats_add_kernel(const int32_t* __restrict__ ids, const float* __restrict__ weights,
+                                       int64_t n, unsigned long long* __restrict__ counts,
+                                       double* __restrict__ wsums, int n_expert) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int32_t e = ids[i];
+    if (e >= 0 && e < n_expert) {
+        atomicAdd(counts + e, 1ULL);
+        atomicAdd(wsums + e, (double) weights[i]);
+    }
+}
+
+__global__ void route_stats_add_window_kernel(const int32_t* __restrict__ win_ids, const float* __restrict__ win_w,
+                                              int n_layers, int max_t, int k, int row_begin, int row_end,
+                                              unsigned long long* __restrict__ counts, double* __restrict__ wsums,
+                                              int n_expert) {
+    const int n_rows = row_end - row_begin;
+    const int64_t total = (int64_t) n_layers * n_rows * k;
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int j = (int) (idx % k);
+    const int64_t tmp = idx / k;
+    const int r = (int) (tmp % n_rows);
+    const int l = (int) (tmp / n_rows);
+    const int t = row_begin + r;
+    const int64_t off = ((int64_t) l * max_t + t) * k + j;
+    const int32_t e = win_ids[off];
+    if (e >= 0 && e < n_expert) {
+        const int64_t out_off = (int64_t) l * n_expert + e;
+        atomicAdd(counts + out_off, 1ULL);
+        atomicAdd(wsums + out_off, (double) win_w[off]);
+    }
+}
+}  // namespace
+
+void route_stats_add(const int32_t* ids, const float* weights, int64_t n, uint64_t* counts, double* wsums,
+                     int n_expert, void* stream) {
+    if (n <= 0 || !ids || !weights || !counts || !wsums || n_expert <= 0) return;
+    static_assert(sizeof(uint64_t) == sizeof(unsigned long long));
+    route_stats_add_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        ids, weights, n, reinterpret_cast<unsigned long long*>(counts), wsums, n_expert);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+        basalt::log::error("basalt prefill", "route_stats_add: %s", cudaGetErrorString(status));
+        std::exit(1);
+    }
+}
+
+void route_stats_add_window(const int32_t* win_ids, const float* win_w, int n_layers, int max_t, int k,
+                            int row_begin, int row_end, uint64_t* counts, double* wsums, int n_expert,
+                            void* stream) {
+    const int n_rows = row_end - row_begin;
+    if (n_layers <= 0 || n_rows <= 0 || k <= 0 || !win_ids || !win_w || !counts || !wsums || n_expert <= 0) return;
+    static_assert(sizeof(uint64_t) == sizeof(unsigned long long));
+    const int64_t total = (int64_t) n_layers * n_rows * k;
+    route_stats_add_window_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        win_ids, win_w, n_layers, max_t, k, row_begin, row_end,
+        reinterpret_cast<unsigned long long*>(counts), wsums, n_expert);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+        basalt::log::error("basalt prefill", "route_stats_add_window: %s", cudaGetErrorString(status));
+        std::exit(1);
+    }
+}
+
+namespace {
+
+__global__ void route_refill_kernel(const float* logits, const int32_t* picks, const float* selected,
+                                    int32_t* ids, float* weights, float* refill_w,
+                                    int64_t T, int n_expert, int k) {
+    const int64_t t = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (t >= T) return;
+    const int lane = threadIdx.x % 32;
+    const float* row = logits + t * n_expert;
+    const int32_t* keep = picks + t * k;
+    const int64_t dst = t * (k + 1);
+    float best = -INFINITY;
+    int expert = n_expert;
+    for (int e = lane; e < n_expert; e += 32) {
+        bool chosen = false;
+        for (int j = 0; j < k; ++j) chosen |= keep[j] == e;
+        if (!chosen && row[e] > best) { best = row[e]; expert = e; }
+    }
+    for (int d = 16; d > 0; d >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, best, d);
+        const int e = __shfl_xor_sync(0xffffffffu, expert, d);
+        if (other > best || (other == best && e < expert)) { best = other; expert = e; }
+    }
+    if (lane < k) {
+        ids[dst + lane] = keep[lane];
+        weights[dst + lane] = selected[t * k + lane];
+    }
+    if (lane == 0) {
+        ids[dst + k] = expert;
+        weights[dst + k] = 0.0f;
+        if (refill_w) {
+            const float ref = row[keep[0]];
+            float sum = 0.0f;
+            for (int j = 0; j < k; ++j) sum += expf(row[keep[j]] - ref);
+            refill_w[t] = expf(best - ref) / sum;
+        }
+    }
+}
+
+__global__ void razor_refill_stats_add_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                              const int32_t* __restrict__ ids, const float* __restrict__ weights,
+                                              const float* __restrict__ refill_w, int64_t T, int N, int K,
+                                              int k_stride, int n_expert, unsigned long long* __restrict__ counts,
+                                              double* __restrict__ wsums, double* __restrict__ sqsums) {
+    const int64_t t = (int64_t) blockIdx.x;
+    if (t >= T) return;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ int32_t sh_slot[11];
+    __shared__ int32_t sh_id[11];
+    __shared__ double sh_w[10];
+    __shared__ double sh_wr;
+    __shared__ double sh_warp[8][10];
+
+    if (tid <= K) {
+        sh_slot[tid] = slot[t * k_stride + tid];
+        sh_id[tid] = ids[t * k_stride + tid];
+    }
+    if (tid < K) sh_w[tid] = (double) weights[t * k_stride + tid];
+    if (tid == 0) sh_wr = (double) refill_w[t];
+    __syncthreads();
+
+    double acc[10];
+    for (int k = 0; k < K; ++k) acc[k] = 0.0;
+    for (int d = tid; d < N; d += 256) {
+        double f[10];
+        double c = 0.0;
+        for (int k = 0; k < K; ++k) {
+            const double fk = (double) Dm[(int64_t) sh_slot[k] * N + d];
+            f[k] = fk;
+            c += sh_w[k] * fk;
+        }
+        const double fr = (double) Dm[(int64_t) sh_slot[K] * N + d];
+        const double wr_rr = sh_wr * (fr - c);
+        for (int k = 0; k < K; ++k) {
+            const double diff = sh_w[k] * (f[k] - c) - wr_rr;
+            acc[k] += diff * diff;
+        }
+    }
+    for (int k = 0; k < K; ++k) {
+        double v = acc[k];
+#pragma unroll
+        for (int m = 16; m; m >>= 1) v += __shfl_down_sync(0xffffffffu, v, m);
+        if (lane == 0) sh_warp[warp][k] = v;
+    }
+    __syncthreads();
+
+    if (tid < K) {
+        double sum_sq = 0.0;
+        for (int w = 0; w < 8; ++w) sum_sq += sh_warp[w][tid];
+        const double denom = 1.0 - sh_w[tid] + sh_wr;
+        const double delta_sq = denom > 1e-12 ? (sum_sq / (denom * denom)) : 0.0;
+        const int e = sh_id[tid];
+        if (e >= 0 && e < n_expert) {
+            atomicAdd(counts + e, 1ULL);
+            atomicAdd(wsums + e, sh_w[tid]);
+            atomicAdd(sqsums + e, delta_sq);
+        }
+    }
+}
+
+}  // namespace
+
+void route_refill(const float* logits, const int32_t* picks, const float* selected, int32_t* ids, float* weights,
+                  float* refill_w, int64_t T, int64_t n_expert, int k, void* stream) {
+    route_refill_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+        logits, picks, selected, ids, weights, refill_w, T, (int) n_expert, k);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+        basalt::log::error("basalt prefill", "route_refill: %s", cudaGetErrorString(status));
+        std::exit(1);
+    }
+}
+
+void razor_refill_stats_add(const float* D, const int32_t* slot, const int32_t* ids, const float* weights,
+                            const float* refill_w, int64_t T, int N, int K, int k_stride, int n_expert,
+                            uint64_t* counts, double* wsums, double* sqsums, void* stream) {
+    if (T <= 0 || N <= 0 || K <= 0 || K > 10 || k_stride != K + 1 || !D || !slot || !ids || !weights || !refill_w ||
+        !counts || !wsums || !sqsums || n_expert <= 0)
+        return;
+    static_assert(sizeof(uint64_t) == sizeof(unsigned long long));
+    razor_refill_stats_add_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        D, slot, ids, weights, refill_w, T, N, K, k_stride, n_expert,
+        reinterpret_cast<unsigned long long*>(counts), wsums, sqsums);
+    if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+        basalt::log::error("basalt prefill", "razor_refill_stats_add: %s", cudaGetErrorString(status));
+        std::exit(1);
+    }
+}
+
 void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, void* stream) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::route_count(ids, n, hist, n_expert, stream); break;

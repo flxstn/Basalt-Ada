@@ -205,7 +205,8 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None,
+              drafter_dir=None) -> bool:
     """Verify pack sections and tensor bytes in bounded windows without mapping whole files.
     `max_ram` (bytes): budget worker buffers (RAM_PER_WORKER each), lowering worker count to fit; on Windows the
     process working set also gets that hard maximum."""
@@ -213,6 +214,11 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
         raise S.ConvertError("--max-ram must be at least 64 MiB (64M)")
     m = ModelFile(pack)
     meta = json.loads(m.read("meta"))
+    if meta.get("arch") == "qwen35" and "gguf_kv" in meta:
+        # a dense Qwen3.5 text pack built from a GGUF (Basalt-Ada's converter): its own verifier reads it.
+        from verify_pack_qwen35 import verify_qwen35_text
+
+        return verify_qwen35_text(pack, first_gguf, workers, drafter_dir)
     if "quantized_from" in meta:
         if max_ram is not None:
             raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")
@@ -537,13 +543,15 @@ def _main(argv=None) -> int:
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time in bounded slices)")
+    ap.add_argument("--drafter", metavar="DIR",
+                    help="the DFlash 2 drafter directory, for a dense qwen35 pack built from a GGUF that carries one")
     ap.add_argument("--max-ram", type=parse_size, metavar="SIZE",
                     help="comparison-buffer budget, e.g. 4G (minimum 64M): read tensors in slices, with at most "
                          "one worker per 64 MiB. Metadata and interpreter overhead are additional; on Windows "
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.drafter)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

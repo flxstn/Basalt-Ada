@@ -59,6 +59,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/serve.cpp
   src/models/qwen4exp/serve/solo.cpp
   src/models/qwen4exp/serve/vision.cpp
+  src/models/qwen4exp/serve/expert_mask.cpp
   src/models/qwen4exp/serve/tier_profile.cpp
   src/models/qwen4exp/serve/tiers.cpp
   src/models/qwen4exp/serve/verify.cpp
@@ -214,7 +215,9 @@ if(BUILD_TESTING)
   # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
   add_executable(qwen4exp_late_sizes_test tests/models/qwen4exp/load/late_sizes_test.cpp)
   target_include_directories(qwen4exp_late_sizes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(qwen4exp_late_sizes_test PRIVATE model_qwen4exp warnings)
+  # the engine's expert telemetry calls the prefill's route_stats_add_window, so the CUDA prefill archive has to be
+  # rescanned after the engine archive that references it
+  target_link_libraries(qwen4exp_late_sizes_test PRIVATE model_qwen4exp warnings $<LINK_GROUP:RESCAN,model_qwen4exp_prefill,model_qwen4exp_engine>)
   basalt_cpu_test(NAME qwen4exp_late_sizes_test COMMAND qwen4exp_late_sizes_test)
   add_executable(qwen4exp_pin_plan_test tests/models/qwen4exp/pin_plan_test.cpp)
   target_include_directories(qwen4exp_pin_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)

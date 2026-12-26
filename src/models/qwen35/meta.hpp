@@ -12,15 +12,27 @@
 
 namespace basalt::models::qwen35 {
 
-constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeBf16 = 30, kTypeNvfp4 = 40, kTypeF8 = 44, kTypeNvfp4Planes = 45;
+constexpr int kTypeF32 = 0, kTypeQ8_0 = 8, kTypeQ4K = 12, kTypeQ5K = 13, kTypeQ6K = 14, kTypeBf16 = 30, kTypeNvfp4 = 40,
+              kTypeF8 = 44, kTypeNvfp4Planes = 45;
+
+inline bool is_k_quant(uint32_t type) { return type == kTypeQ4K || type == kTypeQ5K || type == kTypeQ6K; }
+
+inline uint64_t matrix_row_bytes(const TensorInfo& t, int64_t rows, int64_t cols) {
+    if (rows <= 0 || cols <= 0 || t.shape.size() != 2 || t.shape[0] != (uint64_t) cols || t.shape[1] != (uint64_t) rows)
+        return 0;
+    return tensor_payload_bytes(t) / (uint64_t) rows;
+}
 
 /// Why `<base>.weight`, of tensor type `type` and rows x cols, is not a matrix the dense kernels read; empty when it is.
 inline std::string linear_type_error(const std::string& base, uint32_t type, int64_t rows, int64_t cols) {
     if (type == kTypeNvfp4)
         return "qwen35: " + base + ".weight is NVFP4 in ggml blocks, from a pack older than NVFP4_PLANES: re-convert the "
                "pack (tools/convert/convert.py --checkpoint, docs/model-file.md)";
-    if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8)
-        return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4_PLANES and F8_E4M3";
+    if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8 && !is_k_quant(type))
+        return "qwen35: " + base + ".weight is " + ggml_type_name(type) +
+               "; expected Q4_K, Q5_K, Q6_K, Q8_0, NVFP4_PLANES or F8_E4M3";
+    if (is_k_quant(type) && cols % 256 != 0)
+        return "qwen35: " + base + ".weight: K-quant rows must contain whole 256-value blocks";
     if (type == kTypeNvfp4Planes && !kernels::nvfp4p::fits(rows, cols))
         return "qwen35: " + base + ".weight: NVFP4_PLANES of " + std::to_string(rows) + " x " + std::to_string(cols) +
                " (planes need rows in 128s and 64-value groups)";

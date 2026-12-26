@@ -25,8 +25,10 @@ Prefill::Prefill() : impl_(new Impl) {}
 Prefill::~Prefill() { release(); }
 
 void Prefill::reset() {
+    const uint8_t* mask = impl_->expert_mask;
     release();
     impl_.reset(new Impl);
+    impl_->expert_mask = mask;
     stats_ = PrefillStats{};
 }
 
@@ -96,7 +98,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     Impl& m = *impl_;
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
     m.T = chunk; m.cs = (cudaStream_t) stream; m.stats = &stats_;
-    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || (!g.dense() && g.n_expert < 1) || ss.k != K) {
+    if (g.n_embd != N || g.hc != HC || g.hc_lr != LR || (!g.dense() && g.n_expert < 1) || ss.k != g.n_expert_used) {
         err = "prefill: geometry differs from the artifact's"; return false;
     }
     cudaGetDevice(&m.device);

@@ -72,6 +72,8 @@ bool Prefill::Run::execute() {
         err = "tensor mode: prefill link is aborted and must be recovered before reuse";
         return false;
     }
+    if (m.razor_on && !rows_in_place) m.razor_rows += n;
+    if (m.stats_on && !rows_in_place) m.stats_rows += n;
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)

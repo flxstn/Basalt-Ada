@@ -23,6 +23,7 @@ public:
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
+    void request_completed() override { ++e_.stats_completed_requests; }
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override;
     // alone, a read goes in parts of whole chunks, so that it can give way to a shorter request (BYIELD) between two

@@ -93,7 +93,7 @@ static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, flo
 // the window's first rows: the embedding (BF16 in the pack) into the BF16 residual, exactly
 static inline void embed_rows(Model& m, const int32_t* tok, int T, cudaStream_t s) {
     const int H = m.g.n_embd;
-    kernels::iq_embed_rows(30, m.w.embd, (size_t) H * 2, tok, T, H, m.ws.tmp, s);
+    kernels::iq_embed_rows(m.w.embd_type, m.w.embd, m.w.embd_row_bytes, tok, T, H, m.ws.tmp, s);
     kernels::to_bf16(m.ws.tmp, m.ws.x, (int64_t) T * H, s);
 }
 static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, int T, cudaStream_t s) {

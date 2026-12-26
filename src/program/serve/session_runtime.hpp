@@ -367,6 +367,7 @@ private:
     int64_t held_tokens();
     std::string rows_needed(int64_t from) const;
     Flow admit_room() override;
+    Flow decode_readout();
     Flow decode() override;
     Flow complete_begin() override;
     Flow make_room() override;

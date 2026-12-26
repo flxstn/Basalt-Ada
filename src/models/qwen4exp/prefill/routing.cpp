@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/models/qwen4exp/kernels/native_router.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -50,7 +51,21 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     } else if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) {
         return false;
     }
-    route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
+    if (m.expert_mask)
+        basalt::kernels::mask_router_logits(m.logits, m.expert_mask + l * g.n_expert, (int) T, (int) g.n_expert, m.cs);
+    const auto pick = [&](int32_t* ids, float* weights, float* refill) {
+        if (g_razor_refill) {
+            route(m.logits, m.refill_ids, m.refill_selected, T, g.n_expert, g.n_expert_used, m.cs, g.norm_topk);
+            route_refill(m.logits, m.refill_ids, m.refill_selected, ids, weights, refill, T, g.n_expert,
+                         (int) g.n_expert_used, m.cs);
+        } else {
+            route(m.logits, ids, weights, T, g.n_expert, K, m.cs, g.norm_topk);
+        }
+    };
+    pick(m.ids, m.w, m.refill_w);
+    if (m.stats_on)
+        route_stats_add(m.ids, m.w, T * K, m.stats_cnt + l * g.n_expert, m.stats_wsum + l * g.n_expert,
+                        (int) g.n_expert, m.cs);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE && needs_route_guess(m.host_res, l + 1, g.n_expert)) {
@@ -58,7 +73,9 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
         if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
-            route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
+            if (m.expert_mask)
+                basalt::kernels::mask_router_logits(m.logits, m.expert_mask + (l + 1) * g.n_expert, (int) T, (int) g.n_expert, m.cs);
+            pick(m.guess_ids, m.guess_w, nullptr);
             copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
             guess_for = l + 1;
         }

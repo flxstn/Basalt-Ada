@@ -25,6 +25,7 @@ struct Dims {
         : N(s.embd), D(4 * s.embd), C(s.conv()), ZV(s.value()), HV(s.gdn_v), FF(s.ff), NH(s.heads), IDXD(s.idx_dim), IDXQ(s.idx_q()), SFF(s.ff),
           LR(s.lr), K(10), NE(512) {}
 };
+inline bool g_razor_refill = false;
 inline Dims g_dims{basalt::models::qwen4exp::kFlash};
 inline void sync_dims(const core::ModelGeometry& g) {
     g_dims = Dims(basalt::models::qwen4exp::active_shape());
@@ -36,7 +37,7 @@ inline void sync_dims(const core::ModelGeometry& g) {
     if (g.n_head > 0) g_dims.NH = g.n_head;
     g_dims.FF = g.n_ff;               // the experts' width (a dense model's gated MLP is read from SFF)
     g_dims.SFF = g.ffn_width();
-    g_dims.K = g.n_expert_used;       // experts the router picks per token (0: a dense model)
+    g_dims.K = g.n_expert_used + (g_razor_refill ? 1 : 0);       // experts the router picks per token (0: a dense model)
     g_dims.NE = g.n_expert;
 }
 inline const int64_t &N = g_dims.N, &D = g_dims.D, &C = g_dims.C, &ZV = g_dims.ZV, &HV = g_dims.HV, &FF = g_dims.FF,
