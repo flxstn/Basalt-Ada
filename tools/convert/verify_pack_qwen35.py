@@ -24,7 +24,7 @@ import arch as A  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile  # noqa: E402
 
-from verify_pack import CMP_CHUNK, EXPERT, ROLES, _bytes_equal, _bytes_equal_2d, parse_index, parse_layout, sha  # noqa: E402
+from verify_pack import CMP_CHUNK, EXPERT, ROLES, _Reader, _bytes_equal, _bytes_equal_2d, parse_index, parse_layout, sha  # noqa: E402
 
 
 def verify_qwen35_text(pack: str, first_gguf, workers: int = 16, drafter_dir=None) -> bool:
@@ -91,10 +91,6 @@ def verify_qwen35_text(pack: str, first_gguf, workers: int = 16, drafter_dir=Non
     else:
         # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
         arch.split_source(src, {k: v for g in src.files for k, v in g.metadata.items()})
-    # Pre-warm shard memmaps on the main thread so worker threads only read src._maps.
-    for name, (_, _, p) in src.where.items():
-        if name not in src.short and p not in src._maps:
-            src._maps[p] = np.asarray(np.memmap(p, dtype=np.uint8, mode="r"))
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
@@ -242,10 +238,17 @@ def verify_qwen35_text(pack: str, first_gguf, workers: int = 16, drafter_dir=Non
             return False
         return _bytes_equal(raw, sec[off:off + n])
 
+    # The source bytes come from upstream's reader (one file handle per thread, no mapping kept), as the
+    # verify_pack.py read path does: SourceModel's own handles are shared between the workers.
+    reader = _Reader()
+
     def one(name):
         if name in src.short:    # the shard stops after its header: the section was copied from --sections-from
             return name, None
-        raw = src.bytes(name)    # size_of's row geometry applies, so an own-section tensor reads whole rows
+        shard, at, n = src.abs_range(name)   # size_of's row geometry applies, so an own-section tensor reads whole rows
+        raw = reader.read(shard, at, n)
+        if raw.size != n:
+            raise S.ConvertError(f"{shard}: {name} holds {raw.size} of {n} bytes")
         if text_qwen35 and name in MTP_OFFSET_NORMS:
             raw = fold_mtp_norm(raw)
         raw = np.frombuffer(raw, dtype=np.uint8) if isinstance(raw, (bytes, bytearray)) \
@@ -293,6 +296,7 @@ def verify_qwen35_text(pack: str, first_gguf, workers: int = 16, drafter_dir=Non
                 bad(f"{name}: bytes differ from the source")
             if done % 200 == 0:
                 print(f"  {done}/{len(todo)} tensors checked", flush=True)
+    reader.close()
     print(f"tensors: {len(todo)} checked, {len(mism)} differ, {len(skipped)} copied from --sections-from")
     if drafter:
         from multiprocessing import Pool
