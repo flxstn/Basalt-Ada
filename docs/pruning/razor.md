@@ -49,6 +49,18 @@ From Appendix D.1 of `2609.30465v4.pdf` (calibration budget & selection stabilit
 - Match your calibration prompts to your target workload (or mix domains if you want a general-purpose cut).
 - Use `tools/razor_tool.py merge` to combine multiple shorter runs rather than trying to collect everything in one uninterrupted session.
 
+## Cross-Quantization Transfer
+
+Profiles and RAZOR stats collected on one quantization of a checkpoint transfer well to other quantizations of the **same base checkpoint**, though they are not bit-for-bit identical:
+
+- **Why they align:** Routers (`moe_router` in BF16, `moe_router_bias` in F32) are kept unquantized across packs, and expert IDs `0..n_experts-1` share the same ordering across all quantizations converted from the same base checkpoint.
+- **Where small drift comes from:** Quantization error in earlier layers slightly perturbs the hidden state `x` fed into deeper routers, and quantization noise in expert weights perturbs the RAZOR refill distance \(\|f_i - f_r\|\).
+  - **`.prof` placement profiles** depend only on routing heat and transfer almost losslessly across quantizations.
+  - **RAZOR pruning masks** transfer reliably for conservative cuts (e.g. 10–25%) or when moving *down* in precision (e.g. `MXFP4` → `UD-IQ3_XXS`).
+  - **Moving *up* in precision** (e.g. collecting on `UD-IQ3_XXS` to prune `MXFP4`) is fine for baseline exploration and early `--expert-mask` tests, but at higher pruning ratios (30–50%+) aggressive 3-bit noise can shift borderline expert rankings.
+- **Recommended workflow:** Before permanently pruning a higher-precision pack (like `MXFP4`) with `tools/razor_tool.py prune`, run one **prefill-only** calibration pass on that target pack over your curated corpus. Since `--razor-stats-save` only needs prefill (no decode), re-collecting exact stats on the target quant is fast and eliminates quantization-mismatch risk.
+- **Do not reuse** stats or masks across different base checkpoints, fine-tunes, or already-pruned `.basalt` packs (where expert IDs have been reindexed).
+
 ## Engine Flags
 
 - `--razor-stats-save PATH`
