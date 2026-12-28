@@ -18,22 +18,30 @@ void check(cudaError_t e) {
 }  // namespace
 
 void PromptPath::iq_experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    iq_experts_run(l, lat, ids, m_.geo().n_used, rows, out, st, true);
+    if (m_.razor_on()) iq_experts_run(l, lat, refill_id_, 1, rows, refill_out_, st, false);
+}
+
+void PromptPath::iq_experts_run(int l, const float* lat, const int32_t* ids, int k_used, int rows, float* out,
+                                cudaStream_t st, bool quantize) {
     using namespace iq;
     const Geometry& g = m_.geo();
     const ExpertLayer& layer = m_.pack().experts[(size_t) l];
-    const int pairs = rows * g.n_used;
+    const int pairs = rows * k_used;
     const uint64_t slot = m_.stage_slot();
     auto& tier = *m_.tier();
     Work& w = *w_;
     std::vector<int32_t> choices(pairs);
     check(cudaMemcpyAsync(choices.data(), ids, pairs * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
     check(cudaStreamSynchronize(st));
-    const size_t stride = kernels::native_q8_1_bytes(g.n_latent);
-    for (int r = 0; r < rows; r += 256)
-        kernels::native_quantize_q8_1(lat + (size_t) r * g.n_latent, (uint8_t*) w.exq + r * stride, g.n_latent,
-                                     std::min(256, rows - r), st);
+    if (quantize) {
+        const size_t stride = kernels::native_q8_1_bytes(g.n_latent);
+        for (int r = 0; r < rows; r += 256)
+            kernels::native_quantize_q8_1(lat + (size_t) r * g.n_latent, (uint8_t*) w.exq + r * stride, g.n_latent,
+                                         std::min(256, rows - r), st);
+    }
 
-    auto plan = group_routes(choices, g.n_expert, g.n_used, stage_n_, [&](int e) {
+    auto plan = group_routes(choices, g.n_expert, k_used, stage_n_, [&](int e) {
         const auto src = tier.locate(l, e);
         return src.dev ? Card : src.pinned ? Ram : File;
     });

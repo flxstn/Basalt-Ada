@@ -332,6 +332,7 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
     const int E = g_.n_embd, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    ra.mask = m_.expert_mask(mw.layer);
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, the experts on the card, staged or the CPU's
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         if (!choose) prompt_->experts(mw.layer, w.lat, w.ids, rows, w.ex_rows, stream_);
@@ -350,6 +351,12 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
                             warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!w.prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
+    if (w.prompt_rows(rows) && m_.razor_on() && mw.layer >= 0 && mw.layer < g_.n_moe) {
+        bk::razor_refill_stats_add_split(w.ex_rows, prompt_->refill_out(), w.ids, w.rw, prompt_->refill_w(), rows, LT, k,
+                                         g_.n_expert, g_.routed_scale, m_.razor_cnt(mw.layer), m_.razor_wsum(mw.layer),
+                                         m_.razor_sq(mw.layer), stream_);
+        if (mw.layer == 0) m_.razor_add_tokens(rows);
+    }
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
 }
@@ -379,10 +386,11 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     bk::RouterArgs ra;
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    ra.mask = m_.expert_mask(mw.layer);
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;
-    if (!w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
+    if (!ra.mask && !w.prompt_rows(rows) && bk::router_select_latent_rows(rows) && k == 10 && LT == 768 && E == 3072 &&
         g_.n_expert == 512 && !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 && !(reinterpret_cast<uintptr_t>(x) & 15u) &&
             !(reinterpret_cast<uintptr_t>(mw.router.w) & 7u))
@@ -405,9 +413,10 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
 }
 
 void grouped_experts(Work& w, const Geometry& g, const ExpertLayer& layer, const unsigned long long* table,
-                     const void* xq_lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
-    const int pairs = rows * g.n_used;
-    bk::moe_plan(ids, rows, g.n_used, g.n_expert, table, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
+                     const void* xq_lat, const int32_t* ids, int rows, float* out, cudaStream_t st, int k_used) {
+    const int k = k_used > 0 ? k_used : g.n_used;
+    const int pairs = rows * k;
+    bk::moe_plan(ids, rows, k, g.n_expert, table, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, st);
     bk::native_expert_grouped(layer.layout, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g.n_expert),
                               pairs, xq_lat, w.ex_scr, out, st);
 }

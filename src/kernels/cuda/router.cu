@@ -302,7 +302,8 @@ struct SelectScratch {
 template <bool kPrior, bool kSigmoid10 = false>
 __device__ void router_select_token(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                     int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                    SelectScratch& sh, const ResidentTabs& held, float prior) {
+                                    SelectScratch& sh, const ResidentTabs& held, float prior,
+                                    const uint8_t* __restrict__ mask = nullptr) {
     if constexpr (kSigmoid10) {
         n_expert = 512;
         k = 10;
@@ -312,7 +313,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     // -inf, is never read from the logits or the bias, and ranks behind every real expert
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = kSigmoid10 ? 16 : (blockDim.x >> 5);
     float s = 0.f, b = -INFINITY;
-    if (kSigmoid10 || e < n_expert) {
+    if ((kSigmoid10 || e < n_expert) && (!mask || mask[e])) {
         s = score(logits[e], gate);
         b = bias ? s + bias[e] : s;
         if (kPrior && held.held(e)) b += prior;
@@ -491,13 +492,13 @@ router_latent_kernel(const float* __restrict__ logits, const float* __restrict__
 template <bool kPrior, bool kSigmoid10 = false>
 __global__ void router_select_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int n_expert,
                                      int k, float scale, int gate, int32_t* __restrict__ ids, float* __restrict__ weights,
-                                     ResidentTabs held, float prior) {
+                                     ResidentTabs held, float prior, const uint8_t* __restrict__ mask) {
     pdl_wait();
     pdl_launch_dependents();
     __shared__ SelectScratch sh;
     const int t = blockIdx.x;
     router_select_token<kPrior, kSigmoid10>(logits + (size_t) t * n_expert, bias, n_expert, k, scale, gate,
-                                            ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior);
+                                            ids + (size_t) t * k, weights + (size_t) t * k, sh, held, prior, mask);
 }
 
 // G gate rows per block for n_embd == 2304 (576 float4s = 2 * 256 + 64) with PDL overlap: a block reads its tokens'
@@ -851,19 +852,165 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
     const int n_thread = (a.n_expert + 31) & ~31;   // whole warps; the generic kernel pads the experts past n_expert
     if (a.prior > 0.0f && a.held.n > 0)
         launch_pdl(router_select_kernel<true>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, a.prior);
+                   (int) a.gate, ids, weights, a.held, a.prior, a.mask);
     else if (a.n_expert == 512 && a.k == 10 && a.gate == RouterGate::Sigmoid)
         launch_pdl(router_select_kernel<false, true>, dim3(n_tokens), dim3(512), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, 0.0f);
-    else if (a.n_expert == 128)
+                   (int) a.gate, ids, weights, a.held, 0.0f, a.mask);
+    else if (!a.mask && a.n_expert == 128)
         launch_pdl(router_select_warp_kernel<128>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
-    else if (a.n_expert == 256)
+    else if (!a.mask && a.n_expert == 256)
         launch_pdl(router_select_warp_kernel<256>, dim3((n_tokens + 3) / 4), dim3(128), 0, st, logits, bias, n_tokens, a.k, a.weight_scale,
                    (int) a.gate, ids, weights);
     else
         launch_pdl(router_select_kernel<false>, dim3(n_tokens), dim3(n_thread), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
-                   (int) a.gate, ids, weights, a.held, 0.0f);
+                   (int) a.gate, ids, weights, a.held, 0.0f, a.mask);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+namespace {
+
+// One warp per token: scans all n_expert entries for the highest-ranked unselected expert under the router's
+// native biased score rule, then computes its unbiased refill pseudo-weight s_r / sum_{j in S} s_j.
+__global__ void router_refill_pick_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                          const int32_t* __restrict__ ids, int n_tokens, int n_expert, int k, int gate,
+                                          int32_t* __restrict__ refill_id, float* __restrict__ refill_w) {
+    const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (t >= n_tokens) return;
+    const int lane = threadIdx.x & 31;
+    const float* row = logits + (size_t) t * n_expert;
+    const int32_t* keep = ids + (size_t) t * k;
+    float best_b = -INFINITY;
+    float best_s = 0.f;
+    int best_e = n_expert;
+    for (int e = lane; e < n_expert; e += 32) {
+        bool chosen = false;
+        for (int j = 0; j < k; ++j) chosen |= (keep[j] == e);
+        if (chosen) continue;
+        const float s = score(row[e], gate);
+        float b = bias ? s + bias[e] : s;
+        if (isnan(b)) b = -INFINITY;
+        if (b > best_b || (b == best_b && e < best_e)) {
+            best_b = b;
+            best_s = s;
+            best_e = e;
+        }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const float ob = __shfl_xor_sync(0xffffffffu, best_b, d);
+        const float os = __shfl_xor_sync(0xffffffffu, best_s, d);
+        const int oe = __shfl_xor_sync(0xffffffffu, best_e, d);
+        if (ob > best_b || (ob == best_b && oe < best_e)) {
+            best_b = ob;
+            best_s = os;
+            best_e = oe;
+        }
+    }
+    if (lane == 0) {
+        refill_id[t] = best_e < n_expert ? best_e : 0;
+        if (gate == (int) RouterGate::Softmax) {
+            const float ref = row[keep[0]];
+            float sum = 0.f;
+            for (int j = 0; j < k; ++j) sum += expf(row[keep[j]] - ref);
+            refill_w[t] = expf(best_s - ref) / (sum + 1e-20f);
+        } else {
+            float sum = 0.f;
+            for (int j = 0; j < k; ++j) sum += score(row[keep[j]], gate);
+            refill_w[t] = best_s / (sum + 1e-20f);
+        }
+    }
+}
+
+__global__ void razor_refill_stats_add_split_kernel(const float* __restrict__ ex_rows,
+                                                    const float* __restrict__ refill_rows,
+                                                    const int32_t* __restrict__ ids,
+                                                    const float* __restrict__ weights,
+                                                    const float* __restrict__ refill_w,
+                                                    int T, int N, int K, int n_expert, float inv_scale,
+                                                    unsigned long long* __restrict__ counts,
+                                                    double* __restrict__ wsums, double* __restrict__ sqsums) {
+    const int t = (int) blockIdx.x;
+    if (t >= T) return;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    __shared__ int32_t sh_id[16];
+    __shared__ double sh_w[16];
+    __shared__ double sh_wr;
+    __shared__ double sh_warp[8][16];
+
+    if (tid < K) {
+        sh_id[tid] = ids[(size_t) t * K + tid];
+        sh_w[tid] = (double) weights[(size_t) t * K + tid] * (double) inv_scale;
+    }
+    if (tid == 0) sh_wr = (double) refill_w[t];
+    __syncthreads();
+
+    double acc[16];
+    for (int k = 0; k < K; ++k) acc[k] = 0.0;
+    const float* tok_ex = ex_rows + (size_t) t * K * N;
+    const float* tok_rf = refill_rows + (size_t) t * N;
+    for (int d = tid; d < N; d += 256) {
+        double f[16];
+        double c = 0.0;
+        for (int k = 0; k < K; ++k) {
+            const double fk = (double) tok_ex[(size_t) k * N + d];
+            f[k] = fk;
+            c += sh_w[k] * fk;
+        }
+        const double fr = (double) tok_rf[d];
+        const double wr_rr = sh_wr * (fr - c);
+        for (int k = 0; k < K; ++k) {
+            const double diff = sh_w[k] * (f[k] - c) - wr_rr;
+            acc[k] += diff * diff;
+        }
+    }
+    for (int k = 0; k < K; ++k) {
+        double v = acc[k];
+#pragma unroll
+        for (int m = 16; m; m >>= 1) v += __shfl_down_sync(0xffffffffu, v, m);
+        if (lane == 0) sh_warp[warp][k] = v;
+    }
+    __syncthreads();
+
+    if (tid < K) {
+        double sum_sq = 0.0;
+        for (int w = 0; w < 8; ++w) sum_sq += sh_warp[w][tid];
+        const double denom = fmax(1.0 - sh_w[tid] + sh_wr, 1e-6);
+        const double delta_sq = sum_sq / (denom * denom);
+        const int e = sh_id[tid];
+        if (e >= 0 && e < n_expert) {
+            atomicAdd(counts + e, 1ULL);
+            atomicAdd(wsums + e, sh_w[tid]);
+            atomicAdd(sqsums + e, delta_sq);
+        }
+    }
+}
+
+}  // namespace
+
+void router_refill_pick(const float* logits, const float* bias, const int32_t* ids, int n_tokens, const RouterArgs& a,
+                        int32_t* refill_id, float* refill_w, void* stream) {
+    if (n_tokens <= 0) return;
+    if (a.n_expert < 2 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k >= a.n_expert)
+        throw std::invalid_argument("router_refill_pick: unsupported geometry");
+    router_refill_pick_kernel<<<(unsigned) ((n_tokens + 7) / 8), 256, 0, (cudaStream_t) stream>>>(
+        logits, bias, ids, n_tokens, a.n_expert, a.k, (int) a.gate, refill_id, refill_w);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void razor_refill_stats_add_split(const float* ex_rows, const float* refill_rows, const int32_t* ids,
+                                  const float* weights, const float* refill_w, int T, int N, int K, int n_expert,
+                                  float weight_scale, uint64_t* counts, double* wsums, double* sqsums, void* stream) {
+    if (T <= 0 || N <= 0 || K <= 0 || K > 16 || n_expert <= 0 || !ex_rows || !refill_rows || !ids || !weights ||
+        !refill_w || !counts || !wsums || !sqsums)
+        return;
+    static_assert(sizeof(uint64_t) == sizeof(unsigned long long));
+    const float inv_scale = weight_scale > 0.f ? (1.0f / weight_scale) : 1.0f;
+    razor_refill_stats_add_split_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        ex_rows, refill_rows, ids, weights, refill_w, T, N, K, n_expert, inv_scale,
+        reinterpret_cast<unsigned long long*>(counts), wsums, sqsums);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

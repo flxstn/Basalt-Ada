@@ -106,6 +106,14 @@ public:
             prompt_tight_staging() = true;
             return true;
         }
+        if (row.id == model::Flag::razor_stats_save) {
+            razor_stats_save_file() = value.text;
+            return true;
+        }
+        if (row.id == model::Flag::expert_mask) {
+            expert_mask_file() = value.text;
+            return true;
+        }
         return false;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {

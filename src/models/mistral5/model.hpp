@@ -17,6 +17,7 @@
 #include "models/mistral5/tp_worker.hpp"
 #include "models/mistral5/vision.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -148,6 +149,18 @@ public:
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
     bool experts_off() const;
+    /// --razor-stats-save: prefill RAZOR refill telemetry (single-GPU, unmasked).
+    bool razor_on() const { return razor_cnt_ != nullptr; }
+    uint64_t* razor_cnt(int l) const { return razor_cnt_ ? razor_cnt_ + (size_t) l * pack_.geo.n_expert : nullptr; }
+    double* razor_wsum(int l) const { return razor_wsum_ ? razor_wsum_ + (size_t) l * pack_.geo.n_expert : nullptr; }
+    double* razor_sq(int l) const { return razor_sq_ ? razor_sq_ + (size_t) l * pack_.geo.n_expert : nullptr; }
+    void razor_add_tokens(int64_t n) { razor_tokens_ += n; }
+    void save_razor_stats(const char* why);
+    void maybe_checkpoint_razor(cudaStream_t st);
+    /// --expert-mask: per-layer device eligibility bytes [n_expert] (null when unmasked or outside 0..n_moe-1).
+    const uint8_t* expert_mask(int l) const {
+        return (expert_mask_ && l >= 0 && l < pack_.geo.n_moe) ? expert_mask_ + (size_t) l * pack_.geo.n_expert : nullptr;
+    }
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
@@ -304,6 +317,14 @@ private:
     std::unique_ptr<TpPromptPath> tp_prompt_;
     std::unique_ptr<BatchScratch> batch_[2];
     mutable core::SharedKvPool kv_pool_[2];
+    std::string razor_stats_path_;
+    uint64_t* razor_cnt_ = nullptr;
+    double* razor_wsum_ = nullptr;
+    double* razor_sq_ = nullptr;
+    int64_t razor_tokens_ = 0;
+    int64_t razor_saved_tokens_ = 0;
+    std::chrono::steady_clock::time_point razor_saved_at_{};
+    uint8_t* expert_mask_ = nullptr;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
@@ -312,6 +333,10 @@ std::string& draft_vocab_file();
 bool& prompt_tight_staging();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
+/// --razor-stats-save FILE: save RAZOR refill telemetry on exit.
+std::string& razor_stats_save_file();
+/// --expert-mask FILE: restrict routed experts to the mask in FILE.
+std::string& expert_mask_file();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

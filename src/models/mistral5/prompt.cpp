@@ -177,7 +177,12 @@ uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
     return buffer_bytes(g, context, kHomeChunk) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows) const {
+    uint64_t b = buffer_bytes(m_.geo(), m_.context(), rows);
+    if (m_.razor_on())
+        b += (uint64_t) rows * (sizeof(int32_t) + sizeof(float) + (uint64_t) m_.geo().n_latent * sizeof(float)) + 768;
+    return b;
+}
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -229,6 +234,11 @@ cudaError_t PromptPath::alloc_all(int n) {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    if (m_.razor_on()) {
+        refill_id_ = (int32_t*) a((size_t) R * sizeof(int32_t));
+        refill_w_ = (float*) a((size_t) R * sizeof(float));
+        refill_out_ = (float*) a((size_t) R * (size_t) g.n_latent * sizeof(float));
+    }
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -257,9 +267,12 @@ void PromptPath::free_all() {
     pass_bytes_ = 0;
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
     hold_ = false;
+    refill_id_ = nullptr;
+    refill_w_ = nullptr;
+    refill_out_ = nullptr;
 }
 
-int PromptPath::pass_limit() const { return selective_ ? 1 : kPassChunks; }
+int PromptPath::pass_limit() const { return (selective_ || m_.razor_on()) ? 1 : kPassChunks; }
 
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
@@ -373,7 +386,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, int left, bool& windows, std::
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
     // tile stays inside it.
-    int tail_rows = most > 0 && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
+    int tail_rows = !m_.razor_on() && most > 0 && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
     const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
         const int rem = rows % rows_;
         return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
@@ -988,6 +1001,7 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bf16_lo(x, route_act_, n, st);
     gemm_xb(router, g.n_expert, E, route_act_, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
+    if (m_.razor_on()) bk::router_refill_pick(rlog, bias, ids, rows, ra, refill_id_, refill_w_, st);
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
@@ -997,9 +1011,11 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw, int e0, int e1, bool rebase) {
+                     const float* rw, int e0, int e1, bool rebase, int k_used, bool force_sort) {
     const int NE = g.n_expert, n = (e1 < 0 ? NE : e1) - e0, LT = g.n_latent, F = g.n_ff_exp;
-    if (e0 == 0 && !rebase) bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
+    const int k = k_used > 0 ? k_used : g.n_used;
+    if ((e0 == 0 && !rebase) || force_sort)
+        bk::moe_sort(ids, rows, k, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     // bounds hold positions in the sorted rows, so a range of the experts reads and writes its own rows
     mx::plan_blocks_w4(b.bounds + e0, n, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
@@ -1059,18 +1075,28 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
             bk::native_quantize_q8_1(lat + (size_t) r * LT, (uint8_t*) w_->exq + r * q8_row, LT, std::min(256, rows - r), st);
     }
     const bool colmajor_dn = m_.tier() && m_.tier()->fmt(l).sparse_down, dn_sectors = m_.tier() && m_.tier()->fmt(l).down_sectors;
+    const bool razor = m_.razor_on();
     // a layer's units in turn (one unless sliced_), each waiting for its ring's copies
     for (int u = first_unit_[(size_t) l]; u < first_unit_[(size_t) l + 1]; ++u) {
         const Unit& unit = units_[(size_t) u];
         if (staging_) cudaStreamWaitEvent(st, copied_[u % stage_rings_], 0);
         if (mx4) {
-            expert_products(g, eb_, up, reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_,
-                            rows, ids, rows, (int64_t) rows * g.n_used, out, st, colmajor_dn, dn_sectors, nullptr, unit.e0, unit.e1);
+            const auto* dn = reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE);
+            expert_products(g, eb_, up, dn, route_act_, rows, ids, rows, (int64_t) rows * g.n_used, out, st, colmajor_dn,
+                            dn_sectors, nullptr, unit.e0, unit.e1, false, g.n_used, razor);
+            if (razor)
+                expert_products(g, eb_, up, dn, route_act_, rows, refill_id_, rows, rows, refill_out_, st, colmajor_dn,
+                                dn_sectors, nullptr, unit.e0, unit.e1, false, 1, true);
         } else {
             // The native products use one window of scratch, even for a much longer staged prompt.
-            for (int r = 0; r < rows; r += kRows)
+            for (int r = 0; r < rows; r += kRows) {
+                const int nr = std::min(kRows, rows - r);
                 grouped_experts(*w_, g, layer, up, (const uint8_t*) w_->exq + r * q8_row, ids + (size_t) r * g.n_used,
-                                std::min(kRows, rows - r), out + (size_t) r * g.n_used * LT, st);
+                                nr, out + (size_t) r * g.n_used * LT, st);
+                if (razor)
+                    grouped_experts(*w_, g, layer, up, (const uint8_t*) w_->exq + r * q8_row, refill_id_ + r,
+                                    nr, refill_out_ + (size_t) r * LT, st, 1);
+            }
         }
         if (staging_ && !hold_) {
             cudaEventRecord(done_[u % stage_rings_], st);   // only the last chunk releases the ring

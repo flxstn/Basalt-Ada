@@ -63,7 +63,8 @@ struct ExpertBufs {
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false,
-                     const float* rw = nullptr, int e0 = 0, int e1 = -1, bool rebase = false);
+                     const float* rw = nullptr, int e0 = 0, int e1 = -1, bool rebase = false, int k_used = -1,
+                     bool force_sort = false);
 
 class PromptPath {
 public:
@@ -119,6 +120,9 @@ public:
     static constexpr int kRoutedOnlyRows = 2048;
     /// The CPU's share of a routed-only read, after experts() and before the rows are combined, into `out` (row r * k + slot).
     void cpu_merge(float* out, cudaStream_t st);
+    /// RAZOR refill buffers for the current chunk (non-null only when --razor-stats-save is enabled).
+    const float* refill_w() const { return refill_w_; }
+    const float* refill_out() const { return refill_out_; }
     /// While one lives, a routed-only read's CPU share runs on at most kReadWorkers workers: more slow the copies out of the
     /// same RAM by more than they gain.
     class ReadWorkers {
@@ -301,6 +305,12 @@ private:
     bool cpu_pending_ = false;
     int cpu_n_ = 0;
     uint64_t ro_reads_ = 0, ro_copies_ = 0, ro_layers_ = 0, ro_cpu_pairs_ = 0, ro_cpu_experts_ = 0;
+    // RAZOR refill telemetry buffers for the current chunk (allocated only when m_.razor_on()).
+    int32_t* refill_id_ = nullptr;
+    float* refill_w_ = nullptr;
+    float* refill_out_ = nullptr;
+    void iq_experts_run(int l, const float* lat, const int32_t* ids, int k_used, int rows, float* out, cudaStream_t st,
+                        bool quantize);
 };
 
 }  // namespace basalt::models::mistral5

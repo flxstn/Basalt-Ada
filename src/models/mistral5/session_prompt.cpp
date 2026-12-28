@@ -131,7 +131,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     }
     win_pos_ = pos0 + rows;
     win_rows_ = 0;
-    return check(err);
+    if (!check(err)) return false;
+    m_.maybe_checkpoint_razor(stream_);
+    return true;
 }
 
 // The prompt path's room back to the tier, before windows decode.

@@ -251,7 +251,7 @@
 "  --gpu-stages         capture the layer as three graphs (mixer / ffn+router / post)\n"
 "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
 "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
-"  --expert-mask P      --serve: Restrict Qwen4 routed experts to the mask in P.\n"
+"  --expert-mask P      --serve: Restrict routed experts to the mask in P.\n"
 "  --expert-stats-save P  --serve: Save routed expert counts and weights on exit.\n"
 "  --razor-stats-save P --serve: Save RAZOR refill measurements on exit.\n"
 "  --expert-profile-save P  --serve: save what the adaptive tier learned (the experts in\n"

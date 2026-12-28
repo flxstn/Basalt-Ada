@@ -388,8 +388,8 @@ __global__ void razor_refill_stats_add_kernel(const float* __restrict__ Dm, cons
     if (tid < K) {
         double sum_sq = 0.0;
         for (int w = 0; w < 8; ++w) sum_sq += sh_warp[w][tid];
-        const double denom = 1.0 - sh_w[tid] + sh_wr;
-        const double delta_sq = denom > 1e-12 ? (sum_sq / (denom * denom)) : 0.0;
+        const double denom = fmax(1.0 - sh_w[tid] + sh_wr, 1e-6);
+        const double delta_sq = sum_sq / (denom * denom);
         const int e = sh_id[tid];
         if (e >= 0 && e < n_expert) {
             atomicAdd(counts + e, 1ULL);

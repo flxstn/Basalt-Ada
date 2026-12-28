@@ -20,7 +20,7 @@ namespace mx = basalt::prefill::mxfp8;
 
 // Whether a read of `rows` rows in all, whose buffers are open, is routed-only: one card, MXFP4 experts, one chunk a pass.
 bool PromptPath::routed_read(int rows) const {
-    return mxfp4_card_ && !no_routed_ && staging_ && rows <= kRoutedOnlyRows && pass_slots() == 1;
+    return !m_.razor_on() && mxfp4_card_ && !no_routed_ && staging_ && rows <= kRoutedOnlyRows && pass_slots() == 1;
 }
 
 // The buffers of routed-only reads, at the first one. False: no room for them, and such reads go on staging every expert.

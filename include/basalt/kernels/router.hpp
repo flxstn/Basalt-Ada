@@ -25,6 +25,8 @@ struct RouterArgs {
     /// weights stay the unbiased s of the chosen, normalised as above.  0 = the plain router, bit for bit.
     float prior = 0.0f;
     ResidentTabs held;
+    /// --expert-mask (opt-in): optional device byte table [n_expert] (1 = eligible, 0 = masked out).
+    const uint8_t* mask = nullptr;
 };
 
 /// logits = gate . x (fp32, gate row-major [n_expert][n_embd]); s = the gate function of the logit; the top-k of s + bias
@@ -55,5 +57,19 @@ bool router_select_latent_rows(int rows);
 /// weights `router` makes from the same logits.
 void router_select(const float* logits, const float* bias, int n_tokens, const RouterArgs& a, int32_t* ids, float* weights,
                    void* stream);
+
+/// RAZOR refill selection: given `logits [n_tokens][n_expert]`, optional `bias [n_expert]`, and the already-chosen
+/// top-k `ids [n_tokens][k]`, selects the rank-(k+1) unselected expert `refill_id [n_tokens]` under the router's
+/// native biased score rule and writes its unbiased refill pseudo-weight `refill_w [n_tokens] = s_r / sum_{j in S} s_j`.
+void router_refill_pick(const float* logits, const float* bias, const int32_t* ids, int n_tokens, const RouterArgs& a,
+                        int32_t* refill_id, float* refill_w, void* stream);
+
+/// RAZOR refill damage accumulation for split expert outputs: `ex_rows [T][k][N]` holds the k routed experts' outputs,
+/// `refill_rows [T][N]` holds the rank-(k+1) expert's output, `weights [T][k]` are normalized weights multiplied by
+/// `weight_scale`, and `refill_w [T]` are unbiased refill pseudo-weights. Accumulates conditional RMS terms into
+/// `counts [n_expert]`, `wsums [n_expert]`, and `sqsums [n_expert]` using denominator clamp max(1 - w_i + w_r, 1e-6).
+void razor_refill_stats_add_split(const float* ex_rows, const float* refill_rows, const int32_t* ids,
+                                  const float* weights, const float* refill_w, int T, int N, int K, int n_expert,
+                                  float weight_scale, uint64_t* counts, double* wsums, double* sqsums, void* stream);
 
 }  // namespace basalt::kernels

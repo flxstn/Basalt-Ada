@@ -13,6 +13,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/razor_stats.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -144,6 +145,7 @@ Mistral5Model::~Mistral5Model() {
         return;
     }
     if (stream_[0]) cudaStreamSynchronize(stream_[0]);
+    save_razor_stats("exit");
     batch_[0].reset();
     prompt_.reset();
     for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
@@ -177,6 +179,57 @@ std::string& draft_vocab_file() {
 std::string& tensor_link_mode() {
     static std::string mode;
     return mode;
+}
+
+std::string& razor_stats_save_file() {
+    static std::string path;
+    return path;
+}
+
+std::string& expert_mask_file() {
+    static std::string path;
+    return path;
+}
+
+void Mistral5Model::save_razor_stats(const char* why) {
+    if (razor_stats_path_.empty() || !razor_cnt_ || !razor_wsum_ || !razor_sq_) return;
+    const Geometry& g = pack_.geo;
+    const size_t total = (size_t) g.n_moe * (size_t) g.n_expert;
+    std::vector<uint64_t> cnt(total, 0ULL);
+    std::vector<double> wsum(total, 0.0), sq(total, 0.0);
+    if (cudaMemcpy(cnt.data(), razor_cnt_, total * sizeof(uint64_t), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(wsum.data(), razor_wsum_, total * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(sq.data(), razor_sq_, total * sizeof(double), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        basalt::log::warn("basalt mistral5", "RAZOR telemetry: failed to copy counters from device (%s)", why);
+        return;
+    }
+    core::RazorStatsMeta meta;
+    meta.arch = "mistral5";
+    meta.model_path = flags_.paths.empty() ? std::string{} : flags_.paths.front();
+    meta.reason = why ? why : "exit";
+    meta.n_layers = g.n_moe;
+    meta.n_experts = g.n_expert;
+    meta.n_experts_used = g.n_used;
+    meta.prefill_tokens = razor_tokens_;
+    std::string err;
+    if (!core::write_razor_stats(razor_stats_path_, meta, cnt, wsum, sq, err)) {
+        basalt::log::warn("basalt mistral5", "RAZOR telemetry: %s", err.c_str());
+        return;
+    }
+    razor_saved_tokens_ = razor_tokens_;
+    razor_saved_at_ = std::chrono::steady_clock::now();
+    basalt::log::info("basalt mistral5", "RAZOR refill telemetry saved to %s (%s; prefill_tokens=%lld)",
+                      razor_stats_path_.c_str(), why, (long long) razor_tokens_);
+}
+
+void Mistral5Model::maybe_checkpoint_razor(cudaStream_t st) {
+    if (!razor_on() || razor_tokens_ <= razor_saved_tokens_) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (razor_saved_at_ != std::chrono::steady_clock::time_point{} &&
+        now - razor_saved_at_ < std::chrono::minutes(5))
+        return;
+    if (st) cudaStreamSynchronize(st);
+    save_razor_stats("checkpoint");
 }
 
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
@@ -412,6 +465,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (req.route.tail_skip >= g.n_used)
         return fail("--route-tail-skip: R must be 1.." + std::to_string(g.n_used - 1) + " (the pack routes " + std::to_string(g.n_used) +
                     " experts per token)");
+    if (!razor_stats_save_file().empty()) {
+        if (req.gpus.cards.size() > 1) return fail("--razor-stats-save runs on one card");
+        if (!expert_mask_file().empty()) return fail("--razor-stats-save requires unmasked routing (cannot combine with --expert-mask)");
+        if (req.route.tail_skip > 0) return fail("--razor-stats-save requires unskipped routing (cannot combine with --route-tail-skip)");
+    }
+    if (!expert_mask_file().empty() && req.gpus.cards.size() > 1)
+        return fail("--expert-mask runs on one card");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -429,6 +489,33 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (fd_ < 0) return fail("cannot open " + path);
     const int file = reads.file_fd(fd_);
     if (tensor) return plan_tp2(req, reads, file);
+    if (!expert_mask_file().empty()) {
+        std::vector<uint8_t> host;
+        int retained = 0;
+        if (!core::load_expert_mask_file(expert_mask_file(), g.n_moe, g.n_expert, g.n_used, host, retained, err))
+            return fail("expert-mask: " + err);
+        if (retained < g.n_expert) {
+            expert_mask_ = static_cast<uint8_t*>(device_buf(host.size()));
+            if (!expert_mask_ || cudaMemcpy(expert_mask_, host.data(), host.size(), cudaMemcpyHostToDevice) != cudaSuccess)
+                return fail("expert-mask: device upload failed");
+            basalt::log::info("basalt mistral5", "expert mask %s: %d/%d experts per layer (%d MoE layers)",
+                              expert_mask_file().c_str(), retained, g.n_expert, g.n_moe);
+        }
+    }
+    if (!razor_stats_save_file().empty()) {
+        razor_stats_path_ = razor_stats_save_file();
+        const size_t total = (size_t) g.n_moe * (size_t) g.n_expert;
+        razor_cnt_ = static_cast<uint64_t*>(device_buf(total * sizeof(uint64_t)));
+        razor_wsum_ = static_cast<double*>(device_buf(total * sizeof(double)));
+        razor_sq_ = static_cast<double*>(device_buf(total * sizeof(double)));
+        if (!razor_cnt_ || !razor_wsum_ || !razor_sq_ ||
+            cudaMemset(razor_cnt_, 0, total * sizeof(uint64_t)) != cudaSuccess ||
+            cudaMemset(razor_wsum_, 0, total * sizeof(double)) != cudaSuccess ||
+            cudaMemset(razor_sq_, 0, total * sizeof(double)) != cudaSuccess)
+            return fail("RAZOR telemetry: device buffer allocation failed");
+        basalt::log::info("basalt mistral5", "RAZOR refill telemetry enabled (%d MoE layers x %d experts -> %s)",
+                          g.n_moe, g.n_expert, razor_stats_path_.c_str());
+    }
     const int64_t E = g.n_embd, V = g.n_vocab;
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)

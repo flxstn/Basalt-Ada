@@ -302,6 +302,8 @@ private:
     // and nothing below runs).  It needs the adaptive tier's counts and the residency table.
     std::vector<double> heat{};
     Clock::time_point profile_saved_at{};
+    Clock::time_point razor_saved_at_{};
+    int64_t razor_saved_tokens_ = 0;
     cudaStream_t adapt_stream{};
     // swaps in flight - (residency index, slot) admitted when adapt_ev has completed
     std::vector<std::pair<int32_t, int32_t>> pending{};

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
 #include "basalt_version.h"
 #include "basalt_git.h"
+#include "basalt/core/razor_stats.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
 #include "session.hpp"
@@ -15,9 +16,15 @@
 namespace basalt::models::qwen4exp::serve {
 
 void Session::between_requests() {
-    if (!profile_save_due(!e_.heat.empty(), e_.o.expert_profile_save_min, e_.profile_saved_at, Clock::now())) return;
-    e_.ba_join();   // the last adaptive round may still be updating the placement and routing counts
-    e_.save_profile("periodic");
+    const auto now = Clock::now();
+    if (profile_save_due(!e_.heat.empty(), e_.o.expert_profile_save_min, e_.profile_saved_at, now)) {
+        e_.ba_join();   // the last adaptive round may still be updating the placement and routing counts
+        e_.save_profile("periodic");
+    }
+    if (!e_.o.razor_stats_save.empty() &&
+        (e_.razor_saved_at_ == Clock::time_point{} || now - e_.razor_saved_at_ >= std::chrono::minutes(5))) {
+        e_.save_razor_stats("checkpoint");
+    }
 }
 
 // write the learned profile (between requests and at QUIT).  A swap or async loan return still in flight counts as
@@ -203,59 +210,25 @@ void Engine::save_razor_stats(const char* why) {
         basalt::log::warn("basalt serve", "RAZOR telemetry: failed to read prefill counters (%s)", why);
         return;
     }
-    std::vector<double> scores(total, 0.0);
-    for (size_t i = 0; i < total; ++i) {
-        const double denom = cnt[i] > 0ULL ? (double) cnt[i] : 1.0;
-        scores[i] = std::sqrt(std::max(0.0, sqsum[i] / denom));
-    }
-
-    const std::filesystem::path out_path(o.razor_stats_save);
-    std::error_code ec;
-    if (out_path.has_parent_path()) std::filesystem::create_directories(out_path.parent_path(), ec);
-    const std::filesystem::path tmp_path = out_path.string() + ".tmp";
-    std::ofstream ofs(tmp_path, std::ios::out | std::ios::trunc);
-    if (!ofs) {
-        basalt::log::warn("basalt serve", "RAZOR telemetry: could not open %s for writing", tmp_path.c_str());
+    if (std::string(why ? why : "") == "checkpoint" && rows <= razor_saved_tokens_) return;
+    basalt::core::RazorStatsMeta meta;
+    meta.arch = "qwen4exp";
+    meta.model_path = o.model;
+    meta.basalt_version = BASALT_VERSION;
+    meta.basalt_revision = std::string(BASALT_BENCH_GIT) + (BASALT_BENCH_DIRTY ? "-dirty" : "");
+    meta.reason = why ? why : "exit";
+    meta.completed_requests = stats_completed_requests;
+    meta.n_layers = g.n_layers;
+    meta.n_experts = g.n_expert;
+    meta.n_experts_used = g.n_expert_used;
+    meta.prefill_tokens = rows;
+    std::string err;
+    if (!basalt::core::write_razor_stats(o.razor_stats_save, meta, cnt, wsum, sqsum, err)) {
+        basalt::log::warn("basalt serve", "RAZOR telemetry: %s", err.c_str());
         return;
     }
-
-    const std::string model_name = std::filesystem::path(o.model).filename().string();
-    ofs << "{\n"
-        << "  \"schema_version\": 1,\n"
-        << "  \"criterion\": \"refill\",\n"
-        << "  \"aggregation\": \"conditional_rms\",\n"
-        << "  \"scope\": \"prefill_only\",\n"
-        << "  \"model\": \"" << json_escape(model_name) << "\",\n"
-        << "  \"model_path\": \"" << json_escape(o.model) << "\",\n"
-        << "  \"basalt_version\": \"" << json_escape(BASALT_VERSION) << "\",\n"
-        << "  \"basalt_revision\": \"" << BASALT_BENCH_GIT << (BASALT_BENCH_DIRTY ? "-dirty" : "") << "\",\n"
-        << "  \"completed_requests\": " << stats_completed_requests << ",\n"
-        << "  \"reason\": \"" << json_escape(why) << "\",\n"
-        << "  \"n_layers\": " << g.n_layers << ",\n"
-        << "  \"n_experts\": " << g.n_expert << ",\n"
-        << "  \"n_experts_used\": " << g.n_expert_used << ",\n"
-        << "  \"prefill_tokens\": " << rows << ",\n"
-        << "  \"activation_counts\": ";
-    write_u64_matrix(ofs, cnt, g.n_layers, g.n_expert);
-    ofs << ",\n  \"routing_weight_sums\": ";
-    write_f64_matrix(ofs, wsum, g.n_layers, g.n_expert);
-    ofs << ",\n  \"razor_damage_sq_sums\": ";
-    write_f64_matrix(ofs, sqsum, g.n_layers, g.n_expert);
-    ofs << ",\n  \"razor_scores\": ";
-    write_f64_matrix(ofs, scores, g.n_layers, g.n_expert);
-    ofs << "\n}\n";
-    ofs.flush();
-    if (!ofs.good()) {
-        basalt::log::warn("basalt serve", "RAZOR telemetry: write failed for %s", tmp_path.c_str());
-        return;
-    }
-    ofs.close();
-    std::filesystem::rename(tmp_path, out_path, ec);
-    if (ec) {
-        basalt::log::warn("basalt serve", "RAZOR telemetry: rename failed for %s: %s",
-                          o.razor_stats_save.c_str(), ec.message().c_str());
-        return;
-    }
+    razor_saved_tokens_ = rows;
+    razor_saved_at_ = Clock::now();
     basalt::log::info("basalt serve",
                       "RAZOR refill telemetry saved to %s (%s; prefill_tokens=%lld)",
                       o.razor_stats_save.c_str(), why, (long long) rows);
