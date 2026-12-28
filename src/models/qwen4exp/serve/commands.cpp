@@ -197,6 +197,7 @@ Engine::~Engine() {
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
+        if (lptune_weights_ != nullptr) { cudaFree(lptune_weights_); lptune_weights_ = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
     }
     for (auto& st : stages) {
@@ -298,6 +299,13 @@ int Engine::init() {
         ((g.n_expert != 256 && g.n_expert != 512) || (g.n_expert_used != 8 && g.n_expert_used != 10) || !g.norm_topk)) {
         basalt::log::error("basalt serve", "RAZOR refill telemetry needs a normalized 8- or 10-pick router with 256 or 512 experts");
         return 1;
+    }
+    if (o.lptune) {
+        std::string why;
+        if (!load_lptune(why)) {
+            basalt::log::error("basalt lptune", "%s", why.c_str());
+            return 2;
+        }
     }
     if (const int code = init_prompt()) return code;
     if (!o.expert_stats_save.empty()) {
