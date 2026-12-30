@@ -824,11 +824,11 @@ const uint16_t* Loaded::gate_pair(const GgufFile& gg, const std::string& p, int 
                 return nullptr;
             }
             queue(gg, *t, staged);
-            blocks_.at(device).f32_gates.push_back({part, staged, elems});
+            blocks_[cur_block_].f32_gates.push_back({part, staged, elems});
         } else {
             queue(gg, *t, part);
             if (is_k_quant(t->type))
-                blocks_.at(device).gates.push_back({part, tensor_payload_bytes(*t), (int) t->type, rows, cols});
+                blocks_[cur_block_].gates.push_back({part, tensor_payload_bytes(*t), (int) t->type, rows, cols});
         }
         part += elems;
     }
@@ -837,8 +837,9 @@ const uint16_t* Loaded::gate_pair(const GgufFile& gg, const std::string& p, int 
 }
 
 bool Loaded::expand_gates(std::string& err) {
-    for (auto& [device, block] : blocks_) {
+    for (Block& block : blocks_) {
         if (block.gates.empty() && block.f32_gates.empty()) continue;
+        const int device = block.dev;
         const core::OnDevice on(device);
         cudaError_t status = cudaSuccess;
         if (!block.gates.empty()) {
